@@ -709,6 +709,7 @@ class GPSPoint(models.Model):
     speed = models.FloatField(null=True, blank=True, help_text="Speed in km/h averaged over 5 points")
 
     table_name = 'GPSPoint'
+    fast_dump = True    # used by Backup.dump_database_table, dumpdata takes very long for millions of points
 
     class Meta:
         ordering = ['timestamp', 'track']

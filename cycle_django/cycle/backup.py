@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import time
+from django.apps import apps
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -71,15 +72,82 @@ class Backup:
             for file_to_remove in files_to_remove:
                 os.remove(file_to_remove)
 
-    @staticmethod
-    def dump_database_table(table: str):
+    @classmethod
+    def dump_database_table(cls, table: str):
         # To load last changes on production instance
         # Natural keys (e.g. the filename of a GPSTrack) instead of the ids, so a dump can be loaded into a database
         # in which the same objects have different ids. No effect on models without natural_key()
-        call_command(
-            "dumpdata", "cycle." + table, output=os.path.join(BACKUP_FOLDER, table + "_dump.json.gz"),
-            use_natural_foreign_keys=True, use_natural_primary_keys=True,
-        )
+        # Write to a temporary file and rename it afterwards, so readers (e.g. a docker container that mounts the
+        # backup folder) never see a partially written dump: the dump of a big table (GPSPoint) takes minutes.
+        # The pid avoids clashes if several processes dump at the same time. The name needs to end with .gz, as
+        # dumpdata selects the compression by the extension
+        filename = os.path.join(BACKUP_FOLDER, table + "_dump.json.gz")
+        tmp_filename = os.path.join(BACKUP_FOLDER, f"{table}_dump.{os.getpid()}.tmp.json.gz")
+        try:
+            model = apps.get_model("cycle", table)
+            if getattr(model, "fast_dump", False) and cls.can_fast_dump(model):
+                start = time.time()
+                count = cls.fast_dump_json(model, tmp_filename)
+                logger.info(f"Dumped {count} objects of {table} in {time.time() - start:.1f}s")
+            else:
+                call_command(
+                    "dumpdata", "cycle." + table, output=tmp_filename,
+                    use_natural_foreign_keys=True, use_natural_primary_keys=True,
+                )
+            os.replace(tmp_filename, filename)  # atomic on the same file system
+        finally:
+            if os.path.exists(tmp_filename):
+                os.remove(tmp_filename)
+
+    @classmethod
+    def can_fast_dump(cls, model) -> bool:
+        """ fast_dump_json only handles fields whose database values are already the JSON values, and foreign keys to
+        models with a natural key. Models with a natural key would need use_natural_primary_keys handling """
+        if hasattr(model, "natural_key"):
+            return False
+        for field in model._meta.concrete_fields:
+            if field.is_relation:
+                if not hasattr(field.related_model, "natural_key"):
+                    return False
+            elif field.get_internal_type() not in cls.JSON_NATIVE_FIELD_TYPES:
+                return False
+        return True
+
+    @staticmethod
+    def fast_dump_json(model, filename: str, chunk_size: int = 10000) -> int:
+        """ Writes the same JSON as dumpdata with natural foreign keys, but much faster for big tables:
+        dumpdata fetches the related object of every row to get its natural key (one query per row, e.g. 2.7E6
+        queries for GPSPoint). Here the natural keys of the related objects are read once and the rows are streamed
+        with values_list """
+        model_label = model._meta.label_lower
+        fields = [field for field in model._meta.concrete_fields if not field.primary_key]
+        natural_keys = {}   # field name -> {pk of related object: natural key}
+        for field in fields:
+            if field.is_relation:
+                natural_keys[field.name] = {
+                    obj.pk: list(obj.natural_key()) for obj in field.related_model._default_manager.all()
+                }
+        names = [field.name for field in fields]
+        columns = [model._meta.pk.attname] + [field.attname for field in fields]
+        lookups = [natural_keys.get(name) for name in names]
+
+        count = 0
+        # dumpdata orders by the primary key as well
+        rows = model._default_manager.order_by("pk").values_list(*columns).iterator(chunk_size=chunk_size)
+        # compresslevel 6 instead of 9: much faster and the file is only slightly bigger
+        with gzip.open(filename, "wt", encoding="utf-8", compresslevel=6) as f:
+            f.write("[")
+            for row in rows:
+                obj_fields = {
+                    name: value if lookup is None or value is None else lookup[value]
+                    for name, lookup, value in zip(names, lookups, row[1:])
+                }
+                if count:
+                    f.write(", ")
+                f.write(json.dumps({"model": model_label, "pk": row[0], "fields": obj_fields}, ensure_ascii=False))
+                count += 1
+            f.write("]")
+        return count
 
     def backup_table(self, data_name: str, data: bytes, csv_dump: bool = True):
         if csv_dump:
