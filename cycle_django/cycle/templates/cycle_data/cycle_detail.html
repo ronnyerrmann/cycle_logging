@@ -10,6 +10,10 @@
   <script src="{% static 'plotly/plotly.min.js' %}"></script>
   {% leaflet_js %}
   {% leaflet_css %}
+  {% if photo_data %}
+    <link rel="stylesheet" href="{% static 'css/photo_viewer.css' %}">
+    <script src="{% static 'js/photo_viewer.js' %}"></script>
+  {% endif %}
 {% endblock %}
 
 {% block content %}
@@ -102,6 +106,9 @@
       </div>
       <button id="saveUpdate">Save changes to database</button>
     {% endif %}
+    {% if photo_data %}
+      {{ photo_viewer_data|json_script:"photo-viewer-data" }}
+    {% endif %}
     <div id="map" style="height: 600px;">
       <script>
         const map = L.map('map', { preferCanvas: true }).setView({{ center | safe }}, {{ zoom }});
@@ -139,23 +146,26 @@
 
         // Add the GPS graphs
         // One multi-polyline for all tracks is much faster than one layer per track
-        L.polyline({{ gps_positions | safe }}, { color: 'blue' }).addTo(map);
+        const gpsPositions = {{ gps_positions | safe }};
+        L.polyline(gpsPositions, { color: 'blue' }).addTo(map);
 
-        // Add the photo thumbnail
-        {% for entry in photo_data %}
-          const icon_{{ forloop.counter }} = L.icon({
-            iconUrl: '{% url 'thumbnail' entry.filename %}',
-            iconSize: [{{ entry.dimensions.width }}, {{ entry.dimensions.height }}],
-            iconAnchor: [0.5 * {{ entry.dimensions.width }}, 0.5 * {{entry.dimensions.height }}],
-            popupAnchor: [0, -25]
+        // Add the photo thumbnails, clicking on them opens the photo viewer
+        {% if photo_data %}
+          const photoViewer = new PhotoViewer({
+            photos: JSON.parse(document.getElementById('photo-viewer-data').textContent),
+            map: map,
+            imageUrl: '{% static 'images/' %}',
+            thumbUrl: '{% url 'thumbnail' '__FILENAME__' %}',
+            track: gpsPositions,
+            tileUrl: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            tileAttribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
           });
-          const marker_{{ forloop.counter }} = L.marker([{{ entry.latitude }}, {{ entry.longitude }}], { icon: icon_{{ forloop.counter }} });
-          marker_{{ forloop.counter }}.addTo(photoLayer);
-          marker_{{ forloop.counter }}.bindTooltip('{{ entry.filename }} - {{entry.description}}', { direction: "top", offset: [0, -10] });
-          marker_{{ forloop.counter }}.on('click', () => {
-            window.open('{% static 'images/'%}{{ entry.filename }}', '_blank'); // Open the URL in a new tab // todo: open on top of current window
+          photoViewer.addMarkers(photoLayer);
+          document.addEventListener('DOMContentLoaded', () => {
+            photoViewer.bindLinks(document);
+            photoViewer.openFromHash();
           });
-        {% endfor %}
+        {% endif %}
 
         {% if adminView %}
           const updatedMarkers = {};
@@ -469,7 +479,7 @@
       {% for entry in photo_data %}
         <tr>
           <td><a href="{% static 'images/'%}{{ entry.filename }}">{{ entry.filename }}</a></td> <td>{{entry.description}}</td>
-          <td><a href="{% static 'images/'%}{{ entry.filename }}"><img src="{% url 'thumbnail' entry.filename %}" alt="Thumbnail for {{ entry.filename }}"></a></td>
+          <td><a href="{% static 'images/'%}{{ entry.filename }}" data-photo="{{ entry.filename }}"><img src="{% url 'thumbnail' entry.filename %}" alt="Thumbnail for {{ entry.filename }}"></a></td>
         </tr>
     {% empty %}
       There are no entries in the database.

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pandas
+import zoneinfo
 from PIL import Image
 import numpy as np
 from typing import Union, Tuple
@@ -824,8 +825,14 @@ class PhotoData(models.Model):
     latitude = models.FloatField()
     longitude = models.FloatField()
     thumbnail = models.BinaryField()
+    # Unix time in seconds (UTC) when the photo was taken, same format as GPSPoint.timestamp
+    taken_at = models.IntegerField(null=True, blank=True, help_text="Unix time in seconds (UTC) the photo was taken")
 
     table_name = 'PhotoData'
+    # Photos for which no time could be found: don't search again every time the background task runs
+    taken_at_not_found = set()
+    # Maximum distance in km between the photo and a GPS point to use the time of the GPS point
+    taken_at_max_gps_distance = 0.2
 
     def __str__(self):
         return self.filename
@@ -848,11 +855,13 @@ class PhotoData(models.Model):
     def backup(self):
         data_string = ""
         for obj in PhotoData.objects.all():
-            data_string += f"{obj.filename};{obj.description};{obj.latitude};{obj.longitude};\n"
+            data_string += f"{obj.filename};{obj.description};{obj.latitude};{obj.longitude};{obj.taken_at or ''};\n"
 
         backup_instance.backup_table(self.table_name, data_string.encode())
 
     def save(self, *args, run_backup=True, **kwargs):
+        if self.taken_at is None:
+            self.taken_at = self.find_taken_at()
         super().save(*args, **kwargs)
         if run_backup:
             self.backup()
@@ -861,10 +870,92 @@ class PhotoData(models.Model):
         super().delete(*args, **kwargs)
         self.backup()
 
+    @staticmethod
+    def exif_taken_at(full_filename: str) -> Union[None, int]:
+        """ Returns the time the photo was taken from the EXIF data as unix time.
+        If the EXIF data doesn't contain the time zone, the time zone of the settings is assumed """
+        try:
+            with Image.open(full_filename) as img:
+                exif = img.getexif()
+                exif_ifd = exif.get_ifd(0x8769)
+        except (OSError, ValueError) as e:
+            logger.warning(f"Couldn't read EXIF data of {full_filename}: {e}")
+            return None
+        # DateTimeOriginal, DateTimeDigitized, DateTime
+        for time_tag, offset_tag in ((36867, 36881), (36868, 36882), (306, 36880)):
+            value = exif_ifd.get(time_tag) or exif.get(time_tag)
+            if not value:
+                continue
+            try:
+                taken = datetime.datetime.strptime(str(value).strip('\x00 ')[:19], "%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                continue
+            offset = exif_ifd.get(offset_tag)   # e.g. "+02:00"
+            tz = None
+            if offset:
+                try:
+                    tz = datetime.datetime.strptime(str(offset).strip('\x00 '), "%z").tzinfo
+                except ValueError:
+                    pass
+            if tz is None:
+                tz = zoneinfo.ZoneInfo(settings.TIME_ZONE)
+            return int(taken.replace(tzinfo=tz).timestamp())
+        return None
+
+    def gps_taken_at(self) -> Union[None, int]:
+        """ Returns the time of the GPS point closest to the photo, if it's closer than taken_at_max_gps_distance.
+        If the route passed the place several times, the closest point wins """
+        # 1 degree latitude is 111 km
+        delta_lat = self.taken_at_max_gps_distance / 111.
+        delta_lon = delta_lat / max(0.01, np.cos(np.radians(self.latitude)))
+        points = GPSPoint.objects.filter(
+            latitude__gte=self.latitude - delta_lat, latitude__lte=self.latitude + delta_lat,
+            longitude__gte=self.longitude - delta_lon, longitude__lte=self.longitude + delta_lon,
+        ).values_list('latitude', 'longitude', 'timestamp')
+        best = None
+        for lat, lon, timestamp in points:
+            # equirectangular approximation is good enough for 200m
+            dist = EARTH_RADIUS * np.hypot(
+                np.radians(lat - self.latitude), np.radians(lon - self.longitude) * np.cos(np.radians(self.latitude))
+            )
+            if dist <= self.taken_at_max_gps_distance and (best is None or dist < best[0]):
+                best = (dist, timestamp)
+        return None if best is None else int(best[1])
+
+    def find_taken_at(self) -> Union[None, int]:
+        """ Time the photo was taken: from the EXIF data, or if not available, from the closest GPS point """
+        if self.filename in self.taken_at_not_found:
+            return None
+        taken_at = None
+        full_filename = self.full_filename
+        if full_filename:
+            taken_at = self.exif_taken_at(full_filename)
+        if taken_at is None:
+            taken_at = self.gps_taken_at()
+        if taken_at is None:
+            self.taken_at_not_found.add(self.filename)
+            logger.info(f"No time found for photo {self.filename}")
+        return taken_at
+
+    @classmethod
+    def fill_taken_at(cls):
+        """ Sets taken_at for all photos that don't have it yet, e.g. after the field was added or after an old
+        dump was loaded """
+        updated = False
+        for obj in cls.objects.filter(taken_at__isnull=True).exclude(filename__in=cls.taken_at_not_found):
+            taken_at = obj.find_taken_at()
+            if taken_at is not None:
+                # update instead of save: don't create a backup for each photo
+                cls.objects.filter(pk=obj.pk).update(taken_at=taken_at)
+                updated = True
+        if updated:
+            cls().backup()
+
     @classmethod
     def load_data(cls):
         backup_instance.load_database_dump(cls.table_name)
         cls.store_files_in_static_folder()
+        cls.fill_taken_at()
 
     @classmethod
     def store_files_in_static_folder(cls):

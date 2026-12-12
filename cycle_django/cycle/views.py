@@ -14,7 +14,7 @@ from typing import Dict, Iterable, Union
 from django.shortcuts import get_object_or_404, render, redirect
 from django.conf import settings
 from django.core import serializers
-from django.db.models import Max, Min, QuerySet
+from django.db.models import F, Max, Min, QuerySet
 from django.http import HttpResponse
 from django.views import generic
 
@@ -574,9 +574,7 @@ def data_detail_view(request, date_wmy=None, entryid=None):
 
     # Add the images
     if 'min_max_coords' in gps_context:
-        coords = gps_context['min_max_coords']
-        context['photo_data'] = PhotoData.objects.filter(
-            latitude__gte=coords[0], latitude__lte=coords[1], longitude__gte=coords[2], longitude__lte=coords[3])
+        context.update(photo_context(gps_context['min_max_coords']))
 
     context['tile_dyn_range'] = get_tile_dynamic_ranges()
 
@@ -965,16 +963,37 @@ def gps_detail_view(request, filename=None):
 
     # Add the images
     if 'min_max_coords' in context:
-        coords = context['min_max_coords']
-        context['photo_data'] = PhotoData.objects.filter(
-            latitude__gte=coords[0], latitude__lte=coords[1], longitude__gte=coords[2], longitude__lte=coords[3])
+        context.update(photo_context(context['min_max_coords']))
 
     return render(request, 'cycle_data/cycle_detail.html', context=context)
 
 
+def photo_context(coords) -> Dict:
+    """ The photos inside the area of the GPS tracks, for the table and the photo viewer
+    :param coords: [min_lat, max_lat, min_lon, max_lon]
+    """
+    photos = list(PhotoData.objects.filter(
+        latitude__gte=coords[0], latitude__lte=coords[1], longitude__gte=coords[2], longitude__lte=coords[3]
+    ).order_by(F('taken_at').asc(nulls_last=True), 'filename'))
+    for photo in photos:
+        photo.thumb_dimensions = photo.dimensions   # only read the thumbnail once
+    # Used by photo_viewer.js
+    viewer_data = [
+        {
+            'f': photo.filename, 'd': photo.description, 'lat': photo.latitude, 'lon': photo.longitude,
+            't': photo.taken_at, 'w': photo.thumb_dimensions['width'], 'h': photo.thumb_dimensions['height'],
+        }
+        for photo in photos
+    ]
+    return {'photo_data': photos, 'photo_viewer_data': viewer_data}
+
+
 def thumbnail_view(request, filename=None):
     photo = get_object_or_404(PhotoData, filename=filename)
-    return HttpResponse(photo.thumbnail, content_type='image/jpeg')
+    response = HttpResponse(photo.thumbnail, content_type='image/jpeg')
+    # The thumbnails are shown many times in the photo viewer, let the browser cache them
+    response['Cache-Control'] = 'public, max-age=86400'
+    return response
 
 
 class GPSDataListView(generic.ListView):
