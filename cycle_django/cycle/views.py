@@ -573,12 +573,22 @@ def data_detail_view(request, date_wmy=None, entryid=None):
     context.update(gps_context)
 
     # Add the images
-    if 'min_max_coords' in gps_context:
-        context.update(photo_context(gps_context['min_max_coords']))
+    context.update(photo_context(context, coords, initial_values))
 
     context['tile_dyn_range'] = get_tile_dynamic_ranges()
 
     return render(request, 'cycle_data/cycle_detail.html', context=context)
+
+
+def shown_area(coords: Dict) -> list:
+    """ The area shown on the map: [min_lat, max_lat, min_lon, max_lon]
+    This won't work for +/- 180 deg longitude
+    :param coords: {'zoom', 'cenLat', 'cenLng'} from read_GpsDateRangeForm
+    """
+    delta_lat = 0.5 * 10**((coords['zoom'] - 9.5) / -3.2)
+    delta_lon = delta_lat / sin(radians(coords['cenLat']))
+    return [coords['cenLat'] - delta_lat, coords['cenLat'] + delta_lat,
+            coords['cenLng'] - delta_lon, coords['cenLng'] + delta_lon]
 
 
 def analyse_gps_data_sets(
@@ -598,13 +608,10 @@ def analyse_gps_data_sets(
     points = GPSPoint.objects.filter(track__in=track_filter)
     if coords:
         # Only use tracks that have at least one point in the shown area
-        # This won't work for +/- 180 deg longitude
-        delta_lat = 0.5 * 10**((coords['zoom'] - 9.5) / -3.2)
-        delta_lon = delta_lat / sin(radians(coords['cenLat']))
+        min_lat, max_lat, min_lon, max_lon = shown_area(coords)
         tracks_in_area = GPSPoint.objects.filter(
             track__in=track_filter,
-            latitude__gt=coords['cenLat'] - delta_lat, latitude__lt=coords['cenLat'] + delta_lat,
-            longitude__gt=coords['cenLng'] - delta_lon, longitude__lt=coords['cenLng'] + delta_lon,
+            latitude__gt=min_lat, latitude__lt=max_lat, longitude__gt=min_lon, longitude__lt=max_lon,
         ).values_list('track', flat=True).distinct()
         points = points.filter(track__in=tracks_in_area)
 
@@ -962,19 +969,43 @@ def gps_detail_view(request, filename=None):
     context['tile_dyn_range'] = get_tile_dynamic_ranges()
 
     # Add the images
-    if 'min_max_coords' in context:
-        context.update(photo_context(context['min_max_coords']))
+    context.update(photo_context(context, coords, initial_values))
 
     return render(request, 'cycle_data/cycle_detail.html', context=context)
 
 
-def photo_context(coords) -> Dict:
-    """ The photos inside the area of the GPS tracks, for the table and the photo viewer
-    :param coords: [min_lat, max_lat, min_lon, max_lon]
+def photo_context(context: Dict, coords: Union[None, Dict], initial_values: Dict) -> Dict:
+    """ The photos for the table and the photo viewer, selected like the GPS data:
+    if only the shown area is plotted, all photos in the shown area, otherwise the photos inside the min/max
+    coordinates of the shown GPS tracks. If a date range is used, only photos taken in that range.
+    :param context: result of analyse_gps_data_sets
+    :param coords: from read_GpsDateRangeForm, not None if only the shown area is plotted
+    :param initial_values: from read_GpsDateRangeForm, contains begin_date and end_date if a date range is used
     """
-    photos = list(PhotoData.objects.filter(
-        latitude__gte=coords[0], latitude__lte=coords[1], longitude__gte=coords[2], longitude__lte=coords[3]
-    ).order_by(F('taken_at').asc(nulls_last=True), 'filename'))
+    if coords:
+        min_lat, max_lat, min_lon, max_lon = shown_area(coords)
+    elif 'min_max_coords' in context:
+        min_lat, max_lat, min_lon, max_lon = context['min_max_coords']
+    else:
+        return {}
+    photos = PhotoData.objects.filter(
+        latitude__gte=min_lat, latitude__lte=max_lat, longitude__gte=min_lon, longitude__lte=max_lon,
+    )
+    begin_date = initial_values.get('begin_date')
+    end_date = initial_values.get('end_date')
+    if begin_date and end_date:
+        # Same time range as used for the GPS tracks, photos without time are only selected by their position
+        if isinstance(begin_date, datetime.datetime):
+            begin_date = begin_date.date()
+        if isinstance(end_date, datetime.datetime):
+            end_date = end_date.date()
+        begin = int(create_timezone_object(begin_date).timestamp())
+        end = int((create_timezone_object(end_date) + datetime.timedelta(days=1)).timestamp()) - 1
+        photos = photos.exclude(taken_at__lt=begin).exclude(taken_at__gt=end)
+    photos = list(photos.order_by(F('taken_at').asc(nulls_last=True), 'filename'))
+    if not photos:
+        return {}
+
     for photo in photos:
         photo.thumb_dimensions = photo.dimensions   # only read the thumbnail once
     # Used by photo_viewer.js
