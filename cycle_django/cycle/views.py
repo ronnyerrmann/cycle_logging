@@ -28,11 +28,28 @@ from my_base import Logging, create_timezone_object, photoStorage, TILES_FOLDERS
 logger = Logging.setup_logger(__name__)
 
 
+PLOT_HEIGHT_PX = 450  # default_height of plot_div
+
+
 def plot_div(fig) -> str:
     """HTML div for a plotly figure; plotly.js is loaded separately from the static folder.
     An explicit default height is needed: since plotly.js 3 a height of 100% inside an auto-height parent no longer
-    falls back to 450px, resulting in a broken/huge white plot area"""
-    return pio.to_html(fig, full_html=False, include_plotlyjs=False, default_height="450px")
+    falls back to 450px, resulting in a broken/huge white plot area.
+    The colorbar (z-axis) title is broken at its spaces; the left margin is left to plotly's automargin so it shrinks to the wrapped titles,
+    giving less white space on narrow screens. 'responsive' lets plotly re-layout when the container
+    changes width."""
+    layout = fig.layout
+    margin = layout.margin
+    if "coloraxis" in layout:
+        # The colorbar (z-axis) title is drawn horizontally at the right, taking width from the
+        # plot on narrow screens, so always break it at its spaces
+        colorbar_title = layout.coloraxis.colorbar.title
+        if isinstance(colorbar_title.text, str) and " " in colorbar_title.text:
+            colorbar_title.text = colorbar_title.text.replace(" ", "<br>")
+    if margin.l is None:
+        fig.update_layout(margin_l=0)
+    return pio.to_html(fig, full_html=False, include_plotlyjs=False, default_height=f"{PLOT_HEIGHT_PX}px",
+                       config={"responsive": True})
 
 FIELDS_TO_LABELS = {"date": "Date", "distance": "Distance [km]", "duration": "Duration", "speed": "Speed [km/h]",
                     "days": "Days", "numberofdays": "Number of Days", "bicycle": "Bicycle"}

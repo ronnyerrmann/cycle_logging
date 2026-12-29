@@ -10,7 +10,6 @@
 {% block content %}
   <h3>Cycle ride list - {{ dataset|safe|replace:"day|Dai" }}ly</h3>
   {% if cycle_data_list %}
-  <ul>
     {% autoescape off %}
         {{ plot_div }}
     {% endautoescape %}
@@ -110,7 +109,6 @@
         {% endfor %}
       </tbody>
     </table>
-  </ul>
   {% else %}
     <p>There is a problem with the database.</p>
   {% endif %}
