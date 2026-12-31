@@ -11,7 +11,7 @@ from typing import Union, Tuple
 
 from django.conf import settings
 from django.db import models, transaction
-from django.db.models import Q, Sum, Count
+from django.db.models import Q, Sum, Count, Min
 from django.urls import reverse
 import django.utils.duration
 # using: python manage.py inspectdb > models.py
@@ -198,49 +198,51 @@ class CycleRides(models.Model):
         self.update_cumulative_values()
         self.backup()
 
-    def update_cumulative_values(self):
-        # Calculate cumulative values
-        date_for_cum = self.date
-        if self.pk:
-            # Object already exists in the database, check for field changes
-            original_obj = CycleRides.objects.get(pk=self.pk)
-            date_for_cum = min(date_for_cum, original_obj.date)
-
-        # Last object with a cumulative distance (for the current bicycle)
-        for obj in CycleRides.objects.filter(date__lt=date_for_cum, bicycle=self.bicycle).order_by('-date'):
-            if obj.cumbicycledistance and obj.cumbicycleduration:
-                prev_cumdistance = obj.cumbicycledistance
-                prev_cumduration = obj.cumbicycleduration
-                break
-            else:
-                date_for_cum = obj.date
-        else:
-            prev_cumdistance = 0.0
-            prev_cumduration = datetime.timedelta(0)
-
+    @classmethod
+    def update_cumulative_values_from_date(cls, date_for_cum: datetime.date, bicycle: Union["Bicycles", None]):
+        """ Recalculate the cumulative values from date_for_cum onwards.
+        If bicycle is given, only the values for that bicycle are updated and the cumulative values over all bicycles
+        are updated from the (possibly earlier) date where the all-bicycles values need to be recalculated.
+        Returns whether anything was changed """
         change = False
-        for obj in CycleRides.objects.filter(date__gte=date_for_cum, bicycle=self.bicycle).order_by('date'):
-            prev_cumdistance += obj.distance
-            prev_cumduration += obj.duration
-            obj.cumbicycledistance = round(prev_cumdistance, 4)
-            obj.cumbicycleduration = prev_cumduration
-            obj.save(no_more_modifications=True)
-            change = True
-            logger.info(f"Updated cumulative values for entry {obj.pk}: {obj.date} for bycle: {self.bicycle}")
+        date_for_cum_all = date_for_cum
+
+        if bicycle is not None:
+            # Last object with a cumulative distance (for the current bicycle)
+            date_for_bicycle = date_for_cum
+            for obj in CycleRides.objects.filter(date__lt=date_for_bicycle, bicycle=bicycle).order_by('-date'):
+                if obj.cumbicycledistance and obj.cumbicycleduration:
+                    prev_cumdistance = obj.cumbicycledistance
+                    prev_cumduration = obj.cumbicycleduration
+                    break
+                else:
+                    date_for_bicycle = obj.date
+            else:
+                prev_cumdistance = 0.0
+                prev_cumduration = datetime.timedelta(0)
+
+            for obj in CycleRides.objects.filter(date__gte=date_for_bicycle, bicycle=bicycle).order_by('date'):
+                prev_cumdistance += obj.distance
+                prev_cumduration += obj.duration
+                obj.cumbicycledistance = round(prev_cumdistance, 4)
+                obj.cumbicycleduration = prev_cumduration
+                obj.save(no_more_modifications=True)
+                change = True
+                logger.info(f"Updated cumulative values for entry {obj.pk}: {obj.date} for bycle: {bicycle}")
 
         # Last object with a cumulative distance (for all)
-        for obj in CycleRides.objects.filter(date__lt=date_for_cum).order_by('-date'):
+        for obj in CycleRides.objects.filter(date__lt=date_for_cum_all).order_by('-date'):
             if obj.cumdistance and obj.cumduration:
                 prev_cumdistance = obj.cumdistance
                 prev_cumduration = obj.cumduration
                 break
             else:
-                date_for_cum = obj.date
+                date_for_cum_all = obj.date
         else:
             prev_cumdistance = 0
             prev_cumduration = datetime.timedelta(0)
 
-        for obj in CycleRides.objects.filter(date__gte=date_for_cum).order_by('date'):
+        for obj in CycleRides.objects.filter(date__gte=date_for_cum_all).order_by('date'):
             prev_cumdistance += obj.distance
             prev_cumduration += obj.duration
             obj.cumdistance = round(prev_cumdistance, 4)
@@ -250,7 +252,17 @@ class CycleRides(models.Model):
             change = True
             logger.info(f"Updated cumulative values for entry {obj.pk}: {obj.date} for all bicycles")
 
-        if change:
+        return change
+
+    def update_cumulative_values(self):
+        # Calculate cumulative values
+        date_for_cum = self.date
+        if self.pk:
+            # Object already exists in the database, check for field changes
+            original_obj = CycleRides.objects.get(pk=self.pk)
+            date_for_cum = min(date_for_cum, original_obj.date)
+
+        if self.update_cumulative_values_from_date(date_for_cum, self.bicycle):
             self.backup(csv_update=False)
 
     @staticmethod
@@ -304,7 +316,10 @@ class CycleRides(models.Model):
             logger.info(f'Loaded data from {filename_csv_import} and renamed file')
         if loaded_backup:
             # Calculate the cumulative values for all entries
-            # Todo: can't run update_cumulative_values as that is not a class function, needs a better way (needs to be on earliest entry for each bicycle)
+            if cls.objects.exists():
+                cls.update_cumulative_values_from_date(
+                    cls.objects.aggregate(first=Min("date"))["first"], None
+                )
             # Update the summary tables if database dump or backup was loaded successfully
             cls.mark_summary_tables(None, update_all=True)
         return loaded_backup
