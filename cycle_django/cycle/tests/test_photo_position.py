@@ -99,7 +99,7 @@ class TestPhotoPositionView(TestCase):
         data = response.json()
         self.assertTrue(data['found'])
         self.assertEqual((data['lat'], data['lon'], data['seconds']), (51.5, -0.1, 20))
-        self.assertIn('can still be moved', data['message'])
+        self.assertIn('from photo time', data['message'])
 
     @patch('cycle.views.photoStorage.full_fillname_or_false', return_value='/photos/IMG_0001.jpg')
     @patch('cycle.models.PhotoData.exif_taken_at', return_value=1767261600 + 3600)   # 1 hour later
