@@ -693,7 +693,10 @@ def analyse_gps_data_sets(
             lon = radians(nogo.longitude)
             nogos.append([sin(lat), cos(lat), lon, nogo.radius / earth_radius])
 
-    df_geoloc = pandas.DataFrame.from_records(list(GeoLocateData.objects.all().values()))
+    # Explicit columns: with no rows pandas creates a DataFrame without columns, failing on the column access below
+    df_geoloc = pandas.DataFrame.from_records(
+        list(GeoLocateData.objects.all().values()), columns=['id', 'name', 'latitude', 'longitude', 'radius']
+    )
     radius_deg = df_geoloc['radius'] / (earth_radius * radians(1))
     radius_deg_lat = radius_deg / np.cos(np.radians(df_geoloc['latitude']))
     # Doesn't work for longitudes at +- 180 and poles
