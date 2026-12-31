@@ -15,7 +15,7 @@ from django.shortcuts import get_object_or_404, render, redirect
 from django.conf import settings
 from django.core import serializers
 from django.db.models import F, Max, Min, QuerySet
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 from django.views import generic
 
 from .models import (
@@ -1041,6 +1041,42 @@ def thumbnail_view(request, filename=None):
     response = HttpResponse(photo.thumbnail, content_type='image/jpeg')
     # The thumbnails are shown many times in the photo viewer, let the browser cache them
     response['Cache-Control'] = 'public, max-age=86400'
+    return response
+
+
+def photo_position_view(request):
+    """ Lookup for the admin photo form (new photo): the time the photo was taken (from the EXIF data) and the
+    position of the GPS point closest in time, if it's within PhotoData.position_max_gps_seconds of the photo.
+    Returns JSON: {'found': bool, 'lat': ..., 'lon': ..., 'taken_at': unix time or null, 'seconds': difference,
+    'message': text to show to the user} """
+    if not request.user.is_superuser:
+        return JsonResponse({'found': False, 'message': 'Not allowed'}, status=403)
+    result = {'found': False, 'taken_at': None, 'message': ''}
+    filename = request.GET.get('filename', '').strip()
+    # Same minimum length as for adding a photo in the admin form
+    if len(filename.replace(' ', '')) > 6:
+        full_filename = photoStorage.full_fillname_or_false(filename)
+        if not full_filename:
+            result['message'] = f'File {filename} not found: position lookup not possible'
+        else:
+            taken_at = PhotoData.exif_taken_at(full_filename)
+            result['taken_at'] = taken_at
+            if taken_at is None:
+                result['message'] = 'No time in the EXIF data of the photo: position lookup not possible'
+            else:
+                position = PhotoData.find_position_at(taken_at)
+                if position is None:
+                    minutes = PhotoData.position_max_gps_seconds // 60
+                    result['message'] = f'No GPS points within {minutes} minutes of the photo time: position not changed'
+                else:
+                    latitude, longitude, seconds = position
+                    result.update({
+                        'found': True, 'lat': latitude, 'lon': longitude, 'seconds': seconds,
+                        'message': f'Position from GPS point {seconds} s from photo time',
+                    })
+    response = JsonResponse(result)
+    # The GPS data can change, a cached result would be stale
+    response['Cache-Control'] = 'no-store'
     return response
 
 

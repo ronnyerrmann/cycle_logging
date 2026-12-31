@@ -102,6 +102,7 @@
             <button type="button" id="addUpdatePhotoButton">Add</button>
             <button type="button" id="cancelPhotoButton">Cancel</button>
             <input type="text" id="identifierInputPhoto" name="identifierPhoto" disabled size="0">
+            <span id="photoPositionMessage" style="margin-left: 10px; font-size: 0.9em;"></span>
         </form>
       </div>
       <button id="saveUpdate">Save changes to database</button>
@@ -380,6 +381,91 @@
             AddNewMarkerPhoto(filename, description, lat, lon, identifier);
           }
 
+          // As soon as the filename of a new photo is entered (e.g. pasted), look up the time the photo was taken
+          // and place the marker (still draggable) at the closest GPS position within 10 minutes of that time
+          let photoPositionSeq = 0;
+          let photoPositionTimer = null;
+          let photoPositionAbort = null;
+
+          function setPhotoPositionMessage(text) {
+            document.getElementById('photoPositionMessage').textContent = text;
+          }
+
+          function cancelPhotoPositionLookup() {
+            photoPositionSeq += 1;
+            if (photoPositionTimer !== null) {
+              clearTimeout(photoPositionTimer);
+              photoPositionTimer = null;
+            }
+            if (photoPositionAbort !== null) {
+              photoPositionAbort.abort();
+              photoPositionAbort = null;
+            }
+            setPhotoPositionMessage('');
+          }
+
+          function lookupPhotoPosition() {
+            if (document.getElementById('identifierInputPhoto').value !== 'New') {
+              return;   // only for a new photo: editing an existing one keeps its position
+            }
+            const filename = document.getElementById('filename').value.trim();
+            if (filename.length <= 6) {
+              cancelPhotoPositionLookup();
+              return;
+            }
+            if (!markersMapPhotos['New']) {
+              return;
+            }
+            const seq = ++photoPositionSeq;
+            if (photoPositionAbort !== null) {
+              photoPositionAbort.abort();
+            }
+            photoPositionAbort = new AbortController();
+            const startLatLng = markersMapPhotos['New'].marker.getLatLng();
+            setPhotoPositionMessage('Looking up position...');
+            fetch('{% url 'photo_position' %}?filename=' + encodeURIComponent(filename), {
+              signal: photoPositionAbort.signal,
+            })
+              .then(response => response.json())
+              .then(data => {
+                if (seq !== photoPositionSeq) {
+                  return;   // a newer lookup or the form was closed in the meantime
+                }
+                if (!data.found) {
+                  setPhotoPositionMessage(data.message || 'Position lookup failed');
+                  return;
+                }
+                const markerObj = markersMapPhotos['New'];
+                if (!markerObj) {
+                  return;
+                }
+                // The user may have moved the marker while the lookup was running: keep the user's position
+                const currentLatLng = markerObj.marker.getLatLng();
+                if (currentLatLng.equals(startLatLng)) {
+                  AddNewMarkerPhoto(markerObj.filename, markerObj.description, data.lat, data.lon, 'New');
+                } else {
+                  setPhotoPositionMessage('Position from GPS not used, the marker was already moved');
+                  return;
+                }
+                setPhotoPositionMessage(data.message);
+              })
+              .catch(error => {
+                if (error.name === 'AbortError' || seq !== photoPositionSeq) {
+                  return;
+                }
+                console.error('Error:', error);
+                setPhotoPositionMessage('Position lookup failed');
+              });
+          }
+
+          document.getElementById('filename').addEventListener('input', function () {
+            cancelPhotoPositionLookup();
+            photoPositionTimer = setTimeout(function () {
+              photoPositionTimer = null;
+              lookupPhotoPosition();
+            }, 350);
+          });
+
           {% for marker in photos %}
             AddNewMarkerPhoto(
               '{{ marker.filename }}', '{{ marker.description }}', {{ marker.latitude | safe }}, {{ marker.longitude | safe }},
@@ -388,6 +474,7 @@
           {% endfor %}
 
           document.getElementById('addNewPhoto').addEventListener('click', function () {
+            cancelPhotoPositionLookup();
             document.getElementById('addNewPhoto').disabled = true;
             document.getElementById('addUpdatePhotoButton').textContent = 'Add';
             document.getElementById('photoFormDiv').style.display = 'block';
@@ -398,6 +485,7 @@
           });
 
           document.getElementById('cancelPhotoButton').addEventListener('click', function () {
+            cancelPhotoPositionLookup();
             var identifier = document.getElementById('identifierInputPhoto').value;
             if(identifier != 'New') {
               RestoreMarkerPhoto(identifier);
@@ -422,6 +510,7 @@
                 }
                 AddNewMarkerPhoto(filename, desc, latLon.lat, latLon.lng, identifier)
                 updatedMarkersPhotos[identifier] = [filename, desc, latLon.lat, latLon.lng];
+                cancelPhotoPositionLookup();
                 // After adding, reset and hide the form
                 document.getElementById('addNewPhoto').disabled = false;
                 document.getElementById('photoFormDiv').style.display = 'none';

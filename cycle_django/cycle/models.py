@@ -833,6 +833,8 @@ class PhotoData(models.Model):
     taken_at_not_found = set()
     # Maximum distance in km between the photo and a GPS point to use the time of the GPS point
     taken_at_max_gps_distance = 0.2
+    # Maximum time in seconds between the photo time and a GPS point to use the position of the GPS point
+    position_max_gps_seconds = 10 * 60
 
     def __str__(self):
         return self.filename
@@ -891,16 +893,22 @@ class PhotoData(models.Model):
             except ValueError:
                 continue
             offset = exif_ifd.get(offset_tag)   # e.g. "+02:00"
-            tz = None
-            if offset:
-                try:
-                    tz = datetime.datetime.strptime(str(offset).strip('\x00 '), "%z").tzinfo
-                except ValueError:
-                    pass
-            if tz is None:
-                tz = zoneinfo.ZoneInfo(settings.TIME_ZONE)
-            return int(taken.replace(tzinfo=tz).timestamp())
+            return PhotoData.exif_taken_to_unix(taken, offset)
         return None
+
+    @staticmethod
+    def exif_taken_to_unix(taken: datetime.datetime, offset: Union[None, str]) -> int:
+        """ Unix time of the EXIF time: if the EXIF data contains the time zone offset (e.g. "+02:00"),
+        that is used, otherwise the time zone of the settings is assumed """
+        tz = None
+        if offset:
+            try:
+                tz = datetime.datetime.strptime(str(offset).strip('\x00 '), "%z").tzinfo
+            except ValueError:
+                pass
+        if tz is None:
+            tz = zoneinfo.ZoneInfo(settings.TIME_ZONE)
+        return int(taken.replace(tzinfo=tz).timestamp())
 
     def gps_taken_at(self) -> Union[None, int]:
         """ Returns the time of the GPS point closest to the photo, if it's closer than taken_at_max_gps_distance.
@@ -921,6 +929,30 @@ class PhotoData(models.Model):
             if dist <= self.taken_at_max_gps_distance and (best is None or dist < best[0]):
                 best = (dist, timestamp)
         return None if best is None else int(best[1])
+
+    @classmethod
+    def find_position_at(cls, taken_at: int) -> Union[None, Tuple[float, float, int]]:
+        """ Position (latitude, longitude) of the GPS point closest in time to taken_at, if it's within
+        position_max_gps_seconds. Returns (latitude, longitude, seconds difference) or None.
+        The closest point in time is the last point before or the first point after taken_at """
+        max_diff = cls.position_max_gps_seconds
+        # There is no index on timestamp (the table is huge, only (track, timestamp) is indexed): the points in the
+        # time range around taken_at are read directly
+        before = GPSPoint.objects.filter(
+            timestamp__gte=taken_at - max_diff, timestamp__lte=taken_at).order_by('-timestamp').values_list(
+            'latitude', 'longitude', 'timestamp').first()
+        after = GPSPoint.objects.filter(
+            timestamp__gt=taken_at, timestamp__lte=taken_at + max_diff).order_by('timestamp').values_list(
+            'latitude', 'longitude', 'timestamp').first()
+        best = None
+        for point in (before, after):
+            if point is not None:
+                diff = abs(point[2] - taken_at)
+                if best is None or diff < best[0]:
+                    best = (diff, point[0], point[1])
+        if best is None:
+            return None
+        return float(best[1]), float(best[2]), int(best[0])
 
     def find_taken_at(self) -> Union[None, int]:
         """ Time the photo was taken: from the EXIF data, or if not available, from the closest GPS point """
