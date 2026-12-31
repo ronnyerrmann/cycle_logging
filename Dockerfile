@@ -17,4 +17,6 @@ WORKDIR /cycle_django_int
 # Only last CMD will be executed
 
 # Without /bin/bash the script wouldn't be executed locally;
-CMD service nginx restart & /bin/sh -c "sh /cycle_logging/cycle_django/docker_startup.sh >> /cycle_logging/docker_run.log 2>&1"
+# Truncate the log on each start, so the last line only reflects this startup (deploy.py watches it for the
+# data import to finish). tee -a instead of >>: python buffers its stdout when not a terminal
+CMD : > /cycle_logging/docker_run.log && service nginx restart & /bin/sh -c "sh /cycle_logging/cycle_django/docker_startup.sh 2>&1 | tee -a /cycle_logging/docker_run.log"

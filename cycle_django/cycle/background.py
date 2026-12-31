@@ -70,6 +70,7 @@ class BackgroundThread(threading.Thread):
                     raise
         for summary in [CycleWeeklySummary, CycleMonthlySummary, CycleYearlySummary]:
             summary.update_fields()
+        logger.info("Finished loading data")
 
     def do_first_startup_tasks(self):
         from .models import PhotoData

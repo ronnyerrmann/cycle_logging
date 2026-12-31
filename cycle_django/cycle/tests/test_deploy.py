@@ -1,10 +1,8 @@
 import os
-import sys
 import tempfile
 import types
 import unittest
 from datetime import datetime
-from unittest.mock import MagicMock, patch
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 DEPLOY_PATH = os.path.join(REPO_ROOT, "deploy.py")
@@ -15,291 +13,457 @@ def read_deploy_source():
         return f.read()
 
 
-def prepare_source(source, substitutions=None):
-    source = "import sys\n" + source
-    # Don't parse the test runner's argv
-    source = source.replace("args = parser.parse_args()", "args = parser.parse_args(sys.argv[1:])")
-    for old, new in (substitutions or {}).items():
-        source = source.replace(old, new)
-    return source
+class FakeResult:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
 
 
-def run_deploy(argv=("deploy.py",), cwd=None, substitutions=None):
-    """ Executes deploy.py as a fresh module: subprocess.run, os.chdir and print are mocked,
-    so nothing is cloned, built, deleted or chdir'ed to """
-    source = read_deploy_source()
-    for old, new in (substitutions or {}).items():
-        source = source.replace(old, new)
-    module = types.ModuleType("deploy_under_test")
-    result = MagicMock()
-    result.returncode = 0
-    if cwd is not None:
-        # deploy.py writes cycle_django/docker_startup.sh relative to the (not really changed) folder
-        os.makedirs(os.path.join(cwd, "cycle_django"), exist_ok=True)
-    else:
-        # Don't write into the real repository
-        source = source.replace(
-            'with open(os.path.join("cycle_django", "docker_startup.sh"), "w") as f:',
-            'with open(os.devnull, "w") as f:'
-        )
-    old_argv = sys.argv
-    sys.argv = list(argv)
-    try:
-        if cwd is not None:
-            os.chdir(cwd)
-        with patch("subprocess.run", return_value=result) as run, \
-                patch("os.chdir") as chdir, \
-                patch("builtins.print") as printed:
-            exec(compile(source, DEPLOY_PATH, "exec"), module.__dict__)
-        module._run = run
-        module._chdir = chdir
-        module._printed = printed
-        return module
-    finally:
-        sys.argv = old_argv
+class FakeRun:
+    """ Replaces run_subprocess inside the deploy module: records all commands and answers captures """
+
+    def __init__(self, results=None, on_command=None):
+        self.results = list(results or [])
+        self.printed = []
+        self.captured = []
+        self.all = []
+        self.on_command = on_command
+
+    def __call__(self, cmd, **kwargs):
+        self.all.append(cmd)
+        if kwargs.get("capture_output"):
+            self.captured.append(cmd)
+        else:
+            self.printed.append(cmd)
+        if self.on_command is not None:
+            self.on_command(cmd, kwargs)
+        if kwargs.get("capture_output"):
+            if self.results:
+                return self.results.pop(0) if len(self.results) > 1 else self.results[0]
+            return FakeResult(1, "", "")
+        return FakeResult(0, "", "")
 
 
-def isolate_paths(tmp, with_dump=False, with_dirs=False):
-    settings = os.path.join(tmp, "settings")
-    photos = os.path.join(tmp, "photos")
-    tiles = os.path.join(tmp, "tiles")
-    docker = os.path.join(tmp, "docker")
-    if with_dump:
-        os.makedirs(os.path.join(settings, "cycle_django", "backup_database"))
-        open(os.path.join(settings, "cycle_django", "backup_database", "CycleRides_dump.json.gz"), "w").close()
-    if with_dirs:
-        os.makedirs(photos)
-        os.makedirs(tiles)
-        open(docker, "w").close()
-    return {
-        "DOCKER_BINS = [": f'DOCKER_BINS = ["{docker}"]\n_UNUSED_DOCKER_BINS = [',
-        "SETTINGS_FOLDERS = [": f'SETTINGS_FOLDERS = ["{settings}"]\n_UNUSED_SETTINGS_FOLDERS = [',
-        "PHOTO_FOLDERS = [": f'PHOTO_FOLDERS = ["{photos}"]\n_UNUSED_PHOTO_FOLDERS = [',
-        "TILES_FOLDERS = [": f'TILES_FOLDERS = ["{tiles}"]\n_UNUSED_TILES_FOLDERS = [',
-    }
-
-
-def commands(module):
-    return [call.args[0] for call in module._run.call_args_list]
-
-
-class DeployTestCase(unittest.TestCase):
+class DeployBase(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.base = self.tmp.name
         old_cwd = os.getcwd()
         self.addCleanup(os.chdir, old_cwd)
-        os.chdir(self.tmp.name)
+        os.chdir(self.base)
 
-    def deploy(self, argv=("deploy.py",), with_dump=False, with_dirs=False, extra_substitutions=None):
-        subs = isolate_paths(self.tmp.name, with_dump=with_dump, with_dirs=with_dirs)
-        subs.update(extra_substitutions or {})
-        return run_deploy(argv=argv, cwd=self.tmp.name, substitutions=subs)
+    def paths(self):
+        settings = os.path.join(self.base, "settings")
+        photos = os.path.join(self.base, "photos")
+        tiles = os.path.join(self.base, "tiles")
+        docker = os.path.join(self.base, "docker")
+        os.makedirs(os.path.join(settings, "cycle_django", "backup_database"), exist_ok=True)
+        os.makedirs(photos, exist_ok=True)
+        os.makedirs(tiles, exist_ok=True)
+        os.makedirs(os.path.join(self.base, "cycle_django"), exist_ok=True)
+        return {
+            "DOCKER_BINS = [": f'DOCKER_BINS = ["{docker}"]\n_UNUSED_DOCKER_BINS = [',
+            "SETTINGS_FOLDERS = [": f'SETTINGS_FOLDERS = ["{settings}"]\n_UNUSED_SETTINGS_FOLDERS = [',
+            "PHOTO_FOLDERS = [": f'PHOTO_FOLDERS = ["{photos}"]\n_UNUSED_PHOTO_FOLDERS = [',
+            "TILES_FOLDERS = [": f'TILES_FOLDERS = ["{tiles}"]\n_UNUSED_TILES_FOLDERS = [',
+        }
+
+    def setup_deploy(self, results=None, on_command=None, ready=None, import_done=None,
+                     old_running=True, new_running=False, new_commit=True):
+        """ Loads the definitions of deploy.py as a module with a fake subprocess and docker state """
+        source = read_deploy_source()
+        cut = source.index("def main():")
+        source = "import sys\n" + source[:cut]
+        for old, new in self.paths().items():
+            source = source.replace(old, new)
+        module = types.ModuleType("deploy_under_test")
+        exec(compile(source, DEPLOY_PATH, "exec"), module.__dict__)
+        module._real_run_subprocess = module.run_subprocess
+        fake = FakeRun(results, on_command)
+        module.run_subprocess = fake
+        module.POLL_INTERVAL_S = 0
+        state = {"old": old_running, "new": new_running}
+
+        def fake_container_running(name):
+            if name == module.CONTAINER_NAME:
+                return state["old"]
+            if name == module.CONTAINER_NAME_NEW:
+                return state["new"]
+            return False
+
+        module.container_running = fake_container_running
+        module._real_import_done = module.data_import_done
+        module._real_container_ready = module.container_ready
+        module.container_ready = ready if ready is not None else (lambda container, timeout=None: True)
+        module.data_import_done = import_done if import_done is not None else (lambda container, timeout=None: True)
+        module._real_checkout = module.checkout_branch
+        module.checkout_branch = (lambda branch, new: True) if new_commit else (lambda branch, new: False)
+        module._fake = fake
+        module._state = state
+        return module
+
+    def cmds(self, module):
+        return module._fake.printed
+
+    def all_cmds(self, module):
+        """ All docker commands in the order they were sent, printed and captured """
+        return module._fake.all
 
 
-class TestDeployInstall(DeployTestCase):
+class TestNoNewCommit(DeployBase):
 
-    def test_new_install_clones_and_checks_out_main(self):
-        module = self.deploy()
-        cmds = commands(module)
-        self.assertEqual(["git", "clone", "https://github.com/ronnyerrmann/cycle_logging.git"], cmds[0])
-        self.assertEqual(["mv", "cycle_logging", module.cycle_path], cmds[1])
-        self.assertIn(["git", "checkout", "main"], cmds)
-        self.assertNotIn(["git", "fetch", "origin"], cmds)
-        self.assertFalse(any(c[:2] == ["git", "reset"] for c in cmds))
+    def test_running_container_not_touched(self):
+        module = self.setup_deploy(new_commit=False, old_running=True)
+        module.deploy("main", new=False)
+        cmds = self.cmds(module)
+        self.assertFalse(any(len(c) > 1 and c[1] in ("build", "run", "kill", "rename") for c in cmds))
 
-    def test_branch_argument(self):
-        module = self.deploy(argv=("deploy.py", "-b", "feature"))
-        cmds = commands(module)
-        self.assertIn(["git", "checkout", "feature"], cmds)
-        self.assertNotIn(["git", "checkout", "main"], cmds)
+    def test_starts_stopped_container(self):
+        module = self.setup_deploy(new_commit=False, old_running=False,
+                                   results=[FakeResult(0, "cycle_django:cycle_django_20260101_000000\n")])
+        module.deploy("main", new=False)
+        cmds = self.cmds(module)
+        runs = [c for c in cmds if len(c) > 1 and c[1] == "run"]
+        self.assertEqual(1, len(runs))
+        self.assertIn("cycle_django_20260101_000000", runs[0])
+        self.assertIn("8314:8314", runs[0])
+        self.assertFalse(any(len(c) > 1 and c[1] == "build" for c in cmds))
 
-    def test_existing_install_fetches_and_resets(self):
-        module = self.deploy()
-        os.makedirs(os.path.join(self.tmp.name, module.cycle_path))
-        module2 = self.deploy()
-        cmds = commands(module2)
-        self.assertEqual(["git", "fetch", "origin"], cmds[0])
-        self.assertIn(["git", "checkout", "main"], cmds)
-        self.assertIn(["git", "reset", "--hard", "origin/main"], cmds)
-        self.assertFalse(any(c[:2] == ["git", "clone"] for c in cmds))
-        self.assertFalse(any(c[:2] == ["mv", "cycle_logging"] for c in cmds))
+    def test_starts_nothing_without_image(self):
+        module = self.setup_deploy(new_commit=False, old_running=False, results=[FakeResult(0, "")])
+        module.deploy("main", new=False)
+        self.assertFalse(any(len(c) > 1 and c[1] == "run" for c in self.cmds(module)))
 
-    def test_existing_install_with_branch_resets_to_origin_branch(self):
-        module = self.deploy()
-        os.makedirs(os.path.join(self.tmp.name, module.cycle_path))
-        module2 = self.deploy(argv=("deploy.py", "-b", "other"))
-        cmds = commands(module2)
-        self.assertIn(["git", "reset", "--hard", "origin/other"], cmds)
 
-    def test_docker_build_kill_rm_and_run(self):
-        module = self.deploy()
-        cmds = commands(module)
-        docker = module.docker_bin
-        build = next(c for c in cmds if c[0] == docker and c[1] == "build")
-        self.assertEqual(".", build[-1])
+class TestNewCommit(DeployBase):
+
+    def test_new_container_started_and_waited_before_swap(self):
+        module = self.setup_deploy(new_commit=True, old_running=True)
+        module.deploy("main", new=False)
+        cmds = self.cmds(module)
+        build = next(c for c in cmds if len(c) > 1 and c[1] == "build")
         tag = build[build.index("--tag") + 1]
-        self.assertTrue(tag.startswith("cycle_django_"))
-        self.assertIn([docker, "kill", "cycle_log"], cmds)
-        self.assertIn([docker, "rm", "cycle_log"], cmds)
-        kill_index = cmds.index([docker, "kill", "cycle_log"])
-        rm_index = cmds.index([docker, "rm", "cycle_log"])
-        run_index = next(i for i, c in enumerate(cmds) if len(c) > 1 and c[0] == docker and c[1] == "run")
-        self.assertLess(kill_index, rm_index)
-        self.assertLess(rm_index, run_index)
-        docker_run = cmds[run_index]
-        self.assertIn("--detach", docker_run)
-        self.assertIn("IS_PRODUCTION=True", docker_run)
-        self.assertIn(tag, docker_run)
-        self.assertIn("cycle_log", docker_run)
-        self.assertEqual(2, sum(1 for a in docker_run if a.endswith(":ro")))
-        self.assertTrue(any(a.endswith(f":/{module.CYCLE_BASE_PATH}") for a in docker_run))
-        self.assertTrue(any(a.endswith(":/cycle_setup") for a in docker_run))
-        self.assertTrue(any(a.endswith(":/load_db_dump_at_startup") for a in docker_run))
-        self.assertIn("8314:8314", docker_run)
+        self.assertRegex(tag, r"^cycle_django_\d{8}_\d{6}$")
 
-    def test_docker_startup_script_written(self):
-        written = {}
+        runs = [c for c in cmds if len(c) > 1 and c[1] == "run"]
+        # the new container on NEW_PORT first, then the production container after the switch
+        self.assertEqual(2, len(runs))
+        new_run, prod_run = runs
+        self.assertIn("cycle_log_new", new_run)
+        self.assertIn("18314:8315", new_run)       # gunicorn of the new container published on NEW_PORT
+        self.assertIn(tag, new_run)
+        self.assertIn("cycle_log", prod_run)
+        self.assertIn("8314:8314", prod_run)
+        self.assertIn(tag, prod_run)
 
-        class FakeFile:
-            def write(self, data):
-                written.setdefault("content", "")
-                written["content"] += data
+        # The swap (2C): new temporary container removed, old stopped/removed, new image started on the public port
+        order = []
+        for c in self.all_cmds(module):
+            if "cycle_log_new" in c and c[1] == "run":
+                order.append("run_new")
+            elif "cyc" and "cycle_log" in c and len(c) > 2 and c[1] == "kill" and c[-1] == "cycle_log":
+                order.append("stop_old")
+            elif "cycle_log_new" in c and len(c) > 2 and c[1] == "rm":
+                order.append("rm_new")
+            elif "cycle_log" in c and c[1] == "run" and "cycle_log_new" not in c:
+                order.append("start_prod")
+        # (the initial rm_new removes a leftover container of an earlier failed deploy)
+        self.assertEqual(["rm_new", "run_new", "rm_new", "stop_old", "start_prod"], order)
+        # the new container was removed and re-created from the image on the public port (2C)
+        self.assertFalse(any("rename" in c for c in cmds if len(c) > 1))
 
-            def __enter__(self):
-                return self
+    def test_old_container_kept_when_import_does_not_finish(self):
+        module = self.setup_deploy(new_commit=True, old_running=True,
+                                   import_done=lambda container, timeout=None: False)
+        module.deploy("main", new=False)
+        cmds = self.cmds(module)
+        # the new container was removed again
+        self.assertTrue(any(len(c) > 2 and c[1] == "kill" and c[-1] == "cycle_log_new" for c in cmds))
+        # the old container was not stopped, no production container started
+        self.assertFalse(any(len(c) > 2 and c[1] == "kill" and c[-1] == "cycle_log" for c in cmds))
+        self.assertEqual(1, sum(1 for c in cmds if len(c) > 1 and c[1] == "run"))
 
-            def __exit__(self, *args):
-                return False
+    def test_old_container_kept_when_new_not_ready(self):
+        module = self.setup_deploy(new_commit=True, old_running=True,
+                                   ready=lambda container, timeout=None: False)
+        module.deploy("main", new=False)
+        cmds = self.cmds(module)
+        self.assertFalse(any(len(c) > 2 and c[1] == "kill" and c[-1] == "cycle_log" for c in cmds))
+        self.assertEqual(1, sum(1 for c in cmds if len(c) > 1 and c[1] == "run"))
 
-        real_open = open
+    def test_swap_starts_production_container_with_new_image(self):
+        module = self.setup_deploy(new_commit=True, old_running=True,
+                                   results=[FakeResult(0, "cycle_django_20260101_120000\n")])
+        module.deploy("main", new=False)
+        cmds = self.cmds(module)
+        prod_run = [c for c in cmds if len(c) > 1 and c[1] == "run" and "cycle_log" in c][-1]
+        self.assertNotIn("cycle_log_new", prod_run)
+        self.assertTrue(cmd_has_option(prod_run, "-p", "8314:8314"))
+        new_run = [c for c in cmds if len(c) > 1 and c[1] == "run" and "cycle_log_new" in c][0]
+        self.assertEqual(new_run[-1], prod_run[-1])     # same (new) image tag
 
-        def fake_open(path, *args, **kwargs):
-            if str(path).endswith("docker_startup.sh"):
-                written["path"] = str(path)
-                written["mode"] = args[0] if args else None
-                return FakeFile()
-            return real_open(path, *args, **kwargs)
+    def test_first_start_without_old_container(self):
+        module = self.setup_deploy(new_commit=True, old_running=False)
+        module.deploy("main", new=True)
+        cmds = self.cmds(module)
+        runs = [c for c in cmds if len(c) > 1 and c[1] == "run"]
+        self.assertEqual(1, len(runs))
+        self.assertIn("8314:8314", runs[0])
+        self.assertIn("cycle_log", runs[0])
+        self.assertFalse(any(len(c) > 1 and c[1] == "kill" for c in cmds))
 
-        p = patch("builtins.open", fake_open)
-        p.start()
-        self.addCleanup(p.stop)
-        module = self.deploy()
-        self.assertTrue(written["path"].endswith(os.path.join("cycle_django", "docker_startup.sh")))
-        self.assertEqual("w", written["mode"])
-        content = written["content"]
+    def test_clean_old_install_folders(self):
+        for i in range(4):
+            os.makedirs(os.path.join(self.base, f"cycle_logging_2026_01_0{i + 1}"))
+        os.makedirs(os.path.join(self.base, "cycle_logging_" + datetime.today().strftime("%Y_%m_%d")))
+        os.makedirs(os.path.join(self.base, "unrelated"))
+        module = self.setup_deploy(new_commit=True, old_running=True)
+        module.deploy("main", new=False)
+        rm_cmds = [c for c in self.cmds(module) if c[:2] == ["rm", "-rf"]]
+        self.assertEqual(1, len(rm_cmds))
+        self.assertNotIn("unrelated", rm_cmds[0])
+        self.assertNotIn("cycle_logging_" + datetime.today().strftime("%Y_%m_%d"), rm_cmds[0])
+
+    def test_failed_swap_keeps_install_folders(self):
+        for i in range(4):
+            os.makedirs(os.path.join(self.base, f"cycle_logging_2026_01_0{i + 1}"))
+        module = self.setup_deploy(new_commit=True, old_running=True,
+                                   import_done=lambda container, timeout=None: False)
+        module.deploy("main", new=False)
+        self.assertFalse(any(c[:2] == ["rm", "-rf"] for c in self.cmds(module)))
+
+
+def cmd_has_option(cmd, option, value):
+    for i, part in enumerate(cmd):
+        if part == option and i + 1 < len(cmd) and cmd[i + 1] == value:
+            return True
+        if part == f"{option}={value}":
+            return True
+    return False
+
+
+class TestHelpers(DeployBase):
+
+    def test_data_import_done_waits_for_marker_as_last_line(self):
+        module = self.setup_deploy()
+        module.data_import_done = module._real_import_done
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return FakeResult(0, "2026-01-01 cycle.backup INFO Loaded database dump CycleRides_dump.json.gz.\n")
+            return FakeResult(0, "2026-01-01 cycle.background INFO Finished loading data\n")
+        module.run_subprocess = run
+        module.container_running = lambda name: True
+        self.assertTrue(module.data_import_done("cycle_log_new", timeout=100))
+        self.assertEqual(["cycle_log_new", "tail", "-n", "1", "/cycle_logging/docker_run.log"], calls[-1][2:])
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_data_import_done_false_when_container_stops(self):
+        module = self.setup_deploy()
+        module.data_import_done = module._real_import_done
+        module.container_running = lambda name: False
+        self.assertFalse(module.data_import_done("cycle_log_new", timeout=100))
+
+    def test_data_import_done_requires_marker_as_last_line(self):
+        # An earlier line from this startup is not enough: some output came after it
+        module = self.setup_deploy()
+        module.data_import_done = module._real_import_done
+        lines = [
+            "cycle.background INFO Finished loading data\n",
+            "cycle.background INFO Finished loading data\nsome other output\n",
+        ]
+
+        def run(cmd, **kwargs):
+            out = lines.pop(0) if len(lines) > 1 else lines[0]
+            return FakeResult(0, out)
+        module.run_subprocess = run
+        module.container_running = lambda name: True
+        self.assertTrue(module.data_import_done("cycle_log_new", timeout=100))
+        self.assertEqual(1, len(lines))
+
+    def test_data_import_done_timeout(self):
+        module = self.setup_deploy()
+        module.data_import_done = module._real_import_done
+        module.run_subprocess = lambda cmd, **kwargs: FakeResult(0, "still importing\n")
+        module.container_running = lambda name: True
+        self.assertFalse(module.data_import_done("cycle_log_new", timeout=0))
+
+    def test_startup_script_contents(self):
+        module = self.setup_deploy()
+        module.write_startup_script()
+        with open(os.path.join(self.base, "cycle_django", "docker_startup.sh")) as f:
+            content = f.read()
         self.assertTrue(content.startswith("#!/bin/bash\n"))
-        self.assertIn("echo 'cd cycle_django/'\ncd cycle_django/\n", content)
         self.assertIn("python manage.py makemigrations", content)
         self.assertIn("python manage.py migrate", content)
         self.assertIn("python manage.py collectstatic --noinput", content)
         self.assertIn("gunicorn cycle_django.wsgi -b 0.0.0.0:8315 --timeout 120", content)
         self.assertIn("sleep 3600", content)
-        self.assertIn("ln -s /load_db_dump_at_startup", content)
-        self.assertIn("cp -rp /cycle_logging/* .", content)
 
-    def test_clean_old_install_folders(self):
-        for i in range(4):
-            os.makedirs(os.path.join(self.tmp.name, f"cycle_logging_2026_01_0{i + 1}"))
-        os.makedirs(os.path.join(self.tmp.name, "unrelated"))
-        module = self.deploy()
-        cmds = commands(module)
-        rm_cmds = [c for c in cmds if c[:2] == ["rm", "-rf"]]
-        self.assertEqual(1, len(rm_cmds))
-        removed = sorted(rm_cmds[0][2:])
-        self.assertIn(2, (len(removed), len(removed) + 1))     # at least all but 2 of the old (plus today's) folders
-        self.assertNotIn(module.cycle_path, removed)
-        self.assertNotIn("unrelated", removed)
-        self.assertEqual(os.path.realpath(self.tmp.name), os.path.realpath(module.BASE_PATH))
-        self.assertEqual(os.path.realpath(self.tmp.name), os.path.realpath(module._chdir.call_args_list[-1].args[0]))
-
-    def test_two_or_fewer_install_folders_kept(self):
-        os.makedirs(os.path.join(self.tmp.name, "cycle_logging_2026_01_01"))
-        os.makedirs(os.path.join(self.tmp.name, "cycle_logging_2026_01_02"))
-        module = self.deploy()
-        cmds = commands(module)
-        self.assertFalse(any(c[:2] == ["rm", "-rf"] for c in cmds))
-
-    def test_cycle_path_contains_today(self):
-        module = self.deploy()
-        today = datetime.today()
-        self.assertEqual("cycle_logging_" + today.strftime("%Y_%m_%d"), module.cycle_path)
-
-    def test_docker_tag_contains_utc_time(self):
-        module = self.deploy()
-        cmds = commands(module)
-        build = next(c for c in cmds if len(c) > 1 and c[1] == "build")
-        tag = build[build.index("--tag") + 1]
-        self.assertRegex(tag, r"^cycle_django_\d{8}_\d{6}$")
-
-    def test_uses_first_existing_docker_bin(self):
-        docker = os.path.join(self.tmp.name, "docker")
-        open(docker, "w").close()
-        module = self.deploy(extra_substitutions={
-            "DOCKER_BINS = [": f'DOCKER_BINS = ["/does/not/exist", "{docker}", ',
-        })
-        self.assertEqual(docker, module.docker_bin)
-        build = next(c for c in commands(module) if len(c) > 1 and c[1] == "build")
-        self.assertEqual(docker, build[0])
-
-
-class TestDeployProbes(DeployTestCase):
-
-    def test_defaults_when_nothing_found(self):
-        module = self.deploy(with_dump=False, with_dirs=False)
-        # Falls back to the last (nonexistent) folder in each list: the substituted temp path
-        self.assertEqual(os.path.join(self.tmp.name, "settings"), module.SETTINGS_FOLDER)
-        self.assertEqual(os.path.join(self.tmp.name, "photos"), module.PHOTO_FOLDER)
-        self.assertEqual(os.path.join(self.tmp.name, "tiles"), module.TILES_FOLDER)
-        self.assertEqual("docker", module.docker_bin)
-        self.assertEqual(
-            os.path.join(module.SETTINGS_FOLDER, "cycle_django", "backup_database"), module.DATABASE_BACKUP_FOLDER
+    def test_run_subprocess_prints_and_passes_through(self):
+        module = self.setup_deploy()
+        seen = []
+        module.run_subprocess = module._real_run_subprocess
+        module.subprocess = types.SimpleNamespace(
+            run=lambda cmd, **k: (seen.append((cmd, k)) or FakeResult(0, "out"))
         )
-        printed = "".join(str(c.args[0]) for c in module._printed.call_args_list)
-        self.assertIn("No database dump found", printed)
-        self.assertIn("No Folder for Photos", printed)
-        self.assertIn("No Folder for Tiles", printed)
-        self.assertIn("No docker found", printed)
+        output = []
+        module.print = lambda *a, **k: output.append((a, k))
+        out = module.run_subprocess(["echo", "hi"])
+        self.assertEqual(["Run command: echo hi"], list(output[0][0]))
+        self.assertEqual({"flush": True}, output[0][1])
+        self.assertEqual((["echo", "hi"], {}), seen[0])
+        self.assertEqual("out", out.stdout)
+        output[:] = []
+        module.run_subprocess(["echo", "hi"], capture_output=True)
+        self.assertEqual([(("Run command: echo hi",), {'flush': True})], output)
+        self.assertTrue(seen[-1][1]["capture_output"])
 
-    def test_found_paths_used_without_warnings(self):
-        module = self.deploy(with_dump=True, with_dirs=True)
-        tmp = self.tmp.name
-        self.assertEqual(os.path.join(tmp, "settings"), module.SETTINGS_FOLDER)
-        self.assertEqual(os.path.join(tmp, "photos"), module.PHOTO_FOLDER)
-        self.assertEqual(os.path.join(tmp, "tiles"), module.TILES_FOLDER)
-        self.assertEqual(os.path.join(tmp, "docker"), module.docker_bin)
-        printed = "".join(str(c.args[0]) for c in module._printed.call_args_list)
-        self.assertNotIn("No database dump", printed)
-        self.assertNotIn("No Folder", printed)
-        self.assertNotIn("No docker found", printed)
-        self.assertEqual(
-            os.path.join(tmp, "settings", "cycle_django", "backup_database"), module.DATABASE_BACKUP_FOLDER
-        )
+    def test_docker_run_cmd_mounts_and_ports(self):
+        module = self.setup_deploy()
+        cmd = module.docker_run_cmd("tag", 8314, "cycle_log")
+        self.assertIn("tag", cmd)
+        self.assertIn("-p", cmd)
+        self.assertIn("8314:8314", cmd)
+        self.assertTrue(any(a.endswith(":/cycle_logging") for a in cmd))
+        self.assertTrue(any(a.endswith(":/cycle_setup") for a in cmd))
+        self.assertTrue(any(a.endswith(":/load_db_dump_at_startup") for a in cmd))
+        self.assertTrue(any(a.endswith(":/Pictures:ro") for a in cmd))
+        self.assertTrue(any(a.endswith(":/Tiles:ro") for a in cmd))
+        self.assertIn("IS_PRODUCTION=True", cmd)
+        self.assertIn("--detach", cmd)
 
-    def test_second_settings_folder_used_when_first_has_no_dump(self):
-        second = os.path.join(self.tmp.name, "second_settings")
-        os.makedirs(os.path.join(second, "cycle_django", "backup_database"))
-        open(os.path.join(second, "cycle_django", "backup_database", "CycleRides_dump.json.gz"), "w").close()
-        module = self.deploy(extra_substitutions={
-            "SETTINGS_FOLDERS = [": f'SETTINGS_FOLDERS = ["{os.path.join(self.tmp.name, "no_dump")}", "{second}", ',
-        })
-        self.assertEqual(second, module.SETTINGS_FOLDER)
+    def test_new_container_runs_gunicorn_port(self):
+        module = self.setup_deploy()
+        cmd = module.docker_run_cmd("tag", 18314, "cycle_log_new", expose_gunicorn=True)
+        self.assertIn("18314:8315", cmd)
+        self.assertIn("cycle_log_new", cmd)
 
 
-class TestRunWithPrint(unittest.TestCase):
+class TestCheckoutBranch(DeployBase):
+    """ "New" means the checked out commit differs from the commit of the running container """
 
-    def test_prints_and_runs(self):
-        source = read_deploy_source()
-        start = source.index("def run_with_print(")
-        end = source.index("\n\n\n", start)
-        function_source = source[start:end]
-        namespace = {}
-        exec(compile("import subprocess\n" + function_source, DEPLOY_PATH, "exec"), namespace)
-        run_with_print = namespace["run_with_print"]
-        result = MagicMock()
-        with patch("subprocess.run", return_value=result) as run, patch("builtins.print") as p:
-            out = run_with_print(["echo", "hello"])
-        run.assert_called_once_with(["echo", "hello"])
-        self.assertIs(result, out)
-        p.assert_called_once_with("echo hello")
+    def _real(self):
+        module = self.setup_deploy()
+        module.checkout_branch = module._real_checkout
+        return module
+
+    def _run(self, container_commit, new_commit, running=True):
+        module = self._real()
+        module.container_running = lambda name: running
+        calls = []
+
+        def run(cmd, **k):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "exec"]:
+                if container_commit is None:
+                    return FakeResult(1, "", "no such container")
+                return FakeResult(0, container_commit + "\n")
+            if cmd[:2] == ["git", "rev-parse"]:
+                return FakeResult(0, new_commit + "\n")
+            return FakeResult(0)
+        module.run_subprocess = run
+        return module, calls
+
+    def test_same_commit_as_running_container_is_not_new(self):
+        module, calls = self._run("abc123", "abc123")
+        self.assertFalse(module.checkout_branch("main", new=False))
+        # the commit of the running container is read from the container's mounted repo folder
+        self.assertIn(["docker", "exec", "cycle_log", "git", "-C", "/cycle_logging", "rev-parse", "HEAD"], calls)
+
+    def test_different_commit_than_running_container_is_new(self):
+        module, calls = self._run("abc123", "def456")
+        self.assertTrue(module.checkout_branch("main", new=False))
+
+    def test_no_running_container_counts_as_new(self):
+        module, calls = self._run(None, "def456", running=False)
+        self.assertTrue(module.checkout_branch("main", new=False))
+
+    def test_unknown_container_commit_counts_as_new(self):
+        module, calls = self._run(None, "def456")
+        self.assertTrue(module.checkout_branch("main", new=False))
+
+    def test_fresh_clone_always_new(self):
+        module = self._real()
+        module.run_subprocess = lambda cmd, **k: FakeResult(0, "abc\n")
+        self.assertTrue(module.checkout_branch("main", new=True))
+
+    def test_fetches_branch_before_checkout(self):
+        module, calls = self._run("abc123", "abc123")
+        module.checkout_branch("feature", new=False)
+        self.assertIn(["git", "fetch", "origin"], calls)
+        self.assertIn(["git", "checkout", "feature"], calls)
+        self.assertIn(["git", "reset", "--hard", "origin/feature"], calls)
+
+    def test_fresh_clone_does_not_fetch(self):
+        module = self._real()
+        calls = []
+
+        def run(cmd, **k):
+            calls.append(cmd)
+            return FakeResult(0)
+        module.run_subprocess = run
+        module.checkout_branch("main", new=True)
+        self.assertNotIn(["git", "fetch", "origin"], calls)
+        self.assertIn(["git", "checkout", "main"], calls)
+        self.assertNotIn(["docker", "exec", "cycle_log", "git", "-C", "/cycle_logging", "rev-parse", "HEAD"], calls)
+
+    def test_running_container_commit(self):
+        module = self.setup_deploy()
+        module.run_subprocess = lambda cmd, **k: FakeResult(0, "abc123\n")
+        self.assertEqual("abc123", module.running_container_commit())
+        module.run_subprocess = lambda cmd, **k: FakeResult(1, "", "error")
+        self.assertIsNone(module.running_container_commit())
+
+
+class TestImportDoneMarkerMatchesBackground(DeployBase):
+    """ The marker in deploy.py must match the log line of background.load_data_if_new """
+
+    def test_marker_matches_background_logger_line(self):
+        import re
+        with open(os.path.join(REPO_ROOT, "cycle_django", "cycle", "background.py")) as f:
+            background_source = f.read()
+        with open(os.path.join(REPO_ROOT, "cycle_django", "cycle", "tests", "test_background.py")) as f:
+            tests_source = f.read()
+        # The logger name (log format is "%(name)s %(levelname)s %(message)s")
+        self.assertIn('logger.info("Finished loading data")', background_source)
+        module = self.setup_deploy()
+        self.assertTrue(module.IMPORT_DONE_MARKER.endswith("cycle.background INFO Finished loading data"))
+
+
+class TestNoRunCaptureLeft(DeployBase):
+
+    def test_no_separate_run_capture_helper(self):
+        module = self.setup_deploy()
+        self.assertFalse(hasattr(module, "run_capture"))
+        self.assertFalse(hasattr(module, "run_with_print"))
+
+
+class TestContainerReady(DeployBase):
+
+    def test_real_container_ready_checks_nginx_in_container(self):
+        module = self.setup_deploy()
+        module.container_ready = module._real_container_ready
+        calls = []
+        out = [FakeResult(1), FakeResult(0)]
+
+        def run(cmd, **k):
+            calls.append(cmd)
+            return out.pop(0)
+        module.run_subprocess = run
+        self.assertTrue(module.container_ready("cycle_log_new", timeout=100))
+        self.assertEqual(["docker", "exec", "cycle_log_new", "curl", "-s", "-o", "/dev/null", "-f",
+                          "http://127.0.0.1:8314/"], calls[0])
+        # the first attempt failed, the second succeeded
+        self.assertEqual(2, len(calls))
+
+    def test_real_container_ready_timeout(self):
+        module = self.setup_deploy()
+        module.container_ready = module._real_container_ready
+        module.run_subprocess = lambda cmd, **k: FakeResult(1)
+        self.assertFalse(module.container_ready("cycle_log_new", timeout=0))

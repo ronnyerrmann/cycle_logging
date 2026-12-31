@@ -47,11 +47,15 @@ class TestLoadDataIfNew(SimpleTestCase):
 
     def test_calls_load_data_and_updates_summaries(self):
         mocks = self._patch_models()
-        BackgroundThread.load_data_if_new()
+        with patch.object(background, "logger") as _logger:
+            BackgroundThread.load_data_if_new()
         for name in self.ALL_MODELS:
             mocks[name].load_data.assert_called_once_with()
         for name in self.SUMMARY_MODELS:
             mocks[name].update_fields.assert_called_once_with()
+        _logger.info.assert_any_call("Finished loading data")
+        # The "finished" line is logged last, so deploy.py can wait for it
+        self.assertEqual("Finished loading data", _logger.info.call_args_list[-1].args[0])
 
     def test_eof_error_is_ignored_and_continues(self):
         mocks = self._patch_models({'CycleRides': EOFError("incomplete transfer")})
