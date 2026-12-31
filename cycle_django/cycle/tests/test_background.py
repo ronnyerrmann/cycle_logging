@@ -47,36 +47,57 @@ class TestLoadDataIfNew(SimpleTestCase):
 
     def test_calls_load_data_and_updates_summaries(self):
         mocks = self._patch_models()
+        # The models return whether they loaded data (MagicMock.load_data() returns a truthy mock)
         with patch.object(background, "logger") as _logger:
-            BackgroundThread.load_data_if_new()
+            loaded = BackgroundThread.load_data_if_new()
         for name in self.ALL_MODELS:
             mocks[name].load_data.assert_called_once_with()
         for name in self.SUMMARY_MODELS:
             mocks[name].update_fields.assert_called_once_with()
+        self.assertTrue(loaded)
         _logger.info.assert_any_call("Finished loading data")
         # The "finished" line is logged last, so deploy.py can wait for it
         self.assertEqual("Finished loading data", _logger.info.call_args_list[-1].args[0])
 
+    def test_nothing_loaded_is_not_logged(self):
+        mocks = self._patch_models({name: lambda: False for name in self.ALL_MODELS})
+        with patch.object(background, "logger") as _logger:
+            loaded = BackgroundThread.load_data_if_new()
+        self.assertFalse(loaded)
+        _logger.info.assert_not_called()
+
+    def test_nothing_loaded_is_logged_when_forced(self):
+        # The first run after startup always logs the line (deploy.py waits for it to know the import is done)
+        self._patch_models({name: lambda: False for name in self.ALL_MODELS})
+        with patch.object(background, "logger") as _logger:
+            loaded = BackgroundThread.load_data_if_new(force_log=True)
+        self.assertFalse(loaded)
+        _logger.info.assert_called_once_with("Finished loading data")
+
     def test_eof_error_is_ignored_and_continues(self):
-        mocks = self._patch_models({'CycleRides': EOFError("incomplete transfer")})
+        mocks = self._patch_models({'CycleRides': EOFError("incomplete transfer"),
+                                    **{name: (lambda: False) for name in self.ALL_MODELS if name != 'CycleRides'}})
         BackgroundThread.load_data_if_new()
         mocks['CycleRides'].load_data.assert_called_once_with()
         mocks['NoGoAreas'].load_data.assert_called_once_with()     # still called after the error
         mocks['CycleWeeklySummary'].update_fields.assert_called_once_with()
 
     def test_operational_error_no_such_table_is_ignored(self):
-        mocks = self._patch_models({'Bicycles': OperationalError("no such table: cycle_bicycles")})
+        mocks = self._patch_models({'Bicycles': OperationalError("no such table: cycle_bicycles"),
+                                    **{name: (lambda: False) for name in self.ALL_MODELS if name != 'Bicycles'}})
         BackgroundThread.load_data_if_new()
         mocks['CycleRides'].load_data.assert_called_once_with()
         mocks['CycleWeeklySummary'].update_fields.assert_called_once_with()
 
     def test_operational_error_locked_is_ignored(self):
-        mocks = self._patch_models({'GPSTrack': OperationalError("database is locked")})
+        mocks = self._patch_models({'GPSTrack': OperationalError("database is locked"),
+                                    **{name: (lambda: False) for name in self.ALL_MODELS if name != 'GPSTrack'}})
         BackgroundThread.load_data_if_new()
         mocks['CycleWeeklySummary'].update_fields.assert_called_once_with()
 
     def test_other_operational_error_is_raised(self):
-        self._patch_models({'CycleRides': OperationalError("disk full")})
+        self._patch_models({'CycleRides': OperationalError("disk full"),
+                            **{name: (lambda: False) for name in self.ALL_MODELS if name != 'CycleRides'}})
         with self.assertRaises(OperationalError):
             BackgroundThread.load_data_if_new()
 
@@ -247,9 +268,15 @@ class TestRun(SimpleTestCase):
         thread.stopped.wait.side_effect = fake_wait
         thread.load_data_if_new = MagicMock()
 
-        thread.run()
+        old_first_done = BackgroundThread.first_load_done
+        BackgroundThread.first_load_done = False
+        try:
+            thread.run()
+        finally:
+            BackgroundThread.first_load_done = old_first_done
 
         self.assertEqual(60, thread.interval)
         self.assertIsNone(thread.first_interval)
-        thread.load_data_if_new.assert_called_once_with()
+        # first run: force_log so deploy.py sees the "finished loading" line even without loaded data
+        thread.load_data_if_new.assert_called_once_with(force_log=True)
         self.assertEqual([5, 60], [c.args[0] for c in thread.stopped.wait.call_args_list])

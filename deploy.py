@@ -31,6 +31,8 @@ STARTUP_LOG = "docker_run.log"
 IMPORT_TIMEOUT_S = 6 * 3600
 STARTUP_TIMEOUT_S = 5 * 60
 POLL_INTERVAL_S = 5
+# A hanging request (e.g. nginx waiting on a starting gunicorn) must not block the deploy forever
+REQUEST_TIMEOUT_S = 20
 
 BASE_PATH = os.getcwd()
 
@@ -81,13 +83,22 @@ def container_running(name):
 
 def container_ready(container, timeout=STARTUP_TIMEOUT_S):
     """ The server in the container answers a request: the nginx in the container (listening on PROD_PORT
-    inside the container) proxies to its own gunicorn, whatever host port the container is published on """
+    inside the container) proxies to its own gunicorn, whatever host port the container is published on.
+    The request has its own (short) timeout so a hanging request doesn't block the deploy """
     deadline = time.time() + timeout
     while True:
-        result = run_subprocess([docker_bin, "exec", container, "curl", "-s", "-o", "/dev/null", "-f",
-                                 f"http://127.0.0.1:{PROD_PORT}/"],
-                                capture_output=True, text=True)
-        if result.returncode == 0:
+        if not container_running(container):
+            return False
+        request_timeout = max(1, min(REQUEST_TIMEOUT_S, int(deadline - time.time())))
+        # The image has no curl/wget, python is installed: urllib with a timeout
+        probe = (f"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{PROD_PORT}/', "
+                 f"timeout={request_timeout})")
+        try:
+            result = run_subprocess([docker_bin, "exec", container, "python", "-c", probe],
+                                    capture_output=True, text=True, timeout=request_timeout + 10)
+        except subprocess.TimeoutExpired:
+            result = None
+        if result is not None and result.returncode == 0:
             return True
         if time.time() >= deadline:
             return False
@@ -101,10 +112,13 @@ def data_import_done(container, timeout=IMPORT_TIMEOUT_S):
     while True:
         if not container_running(container):
             return False
-        result = run_subprocess([docker_bin, "exec", container, "tail", "-n", "1",
-                                 f"/{CYCLE_BASE_PATH}/{STARTUP_LOG}"],
-                                capture_output=True, text=True)
-        if result.returncode == 0 and result.stdout.strip().endswith(IMPORT_DONE_MARKER):
+        try:
+            result = run_subprocess([docker_bin, "exec", container, "tail", "-n", "1",
+                                     f"/{CYCLE_BASE_PATH}/{STARTUP_LOG}"],
+                                    capture_output=True, text=True, timeout=REQUEST_TIMEOUT_S + 10)
+        except subprocess.TimeoutExpired:
+            result = None
+        if result is not None and result.returncode == 0 and result.stdout.strip().endswith(IMPORT_DONE_MARKER):
             return True
         if time.time() >= deadline:
             return False
@@ -171,9 +185,15 @@ def git_head():
 
 def running_container_commit():
     """ The commit the running container was started with. The container runs from its own (previous)
-    install folder, mounted as /cycle_logging in the container, so its git HEAD is read there """
-    result = run_subprocess([docker_bin, "exec", CONTAINER_NAME, "git", "-C", f"/{CYCLE_BASE_PATH}",
-                             "rev-parse", "HEAD"], capture_output=True, text=True)
+    install folder, mounted as /cycle_logging in the container. The image has no git, so HEAD is read from
+    .git/HEAD + the ref file with python """
+    probe = ("import os\n"
+             "p = '/cycle_logging/.git'\n"
+             "head = open(os.path.join(p, 'HEAD')).read().strip()\n"
+             "ref = head.split(' ', 1)[1] if head.startswith('ref: ') else None\n"
+             "print(open(os.path.join(p, ref)).read().strip() if ref else head)")
+    result = run_subprocess([docker_bin, "exec", CONTAINER_NAME, "python", "-c", probe],
+                            capture_output=True, text=True)
     if result.returncode != 0:
         return None
     return result.stdout.strip() or None

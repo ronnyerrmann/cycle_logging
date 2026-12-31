@@ -104,7 +104,7 @@ class Bicycles(models.Model):
 
     @classmethod
     def load_data(cls):
-        backup_instance.load_database_dump(cls.table_name)
+        return backup_instance.load_database_dump(cls.table_name)
 
 
 class CycleRides(models.Model):
@@ -307,6 +307,7 @@ class CycleRides(models.Model):
             # Todo: can't run update_cumulative_values as that is not a class function, needs a better way (needs to be on earliest entry for each bicycle)
             # Update the summary tables if database dump or backup was loaded successfully
             cls.mark_summary_tables(None, update_all=True)
+        return loaded_backup
 
 
 def update_fields_common(my_filter, obj):
@@ -440,7 +441,7 @@ class GPSFilesToIgnore(models.Model):
 
     @classmethod
     def load_data(cls):
-        backup_instance.load_database_dump(cls.table_name)
+        return backup_instance.load_database_dump(cls.table_name)
 
 
 class GPSTrackManager(models.Manager):
@@ -500,9 +501,10 @@ class GPSTrack(models.Model):
     @classmethod
     def load_data(cls):
         # Tracks first, as the points reference them
-        backup_instance.load_database_dump(cls.table_name, bulk_model=cls)
-        GPSPoint.load_data()
-        cls.import_gpx_file_to_database()
+        loaded = backup_instance.load_database_dump(cls.table_name, bulk_model=cls)
+        loaded |= GPSPoint.load_data()
+        loaded |= cls.import_gpx_file_to_database()
+        return loaded
 
     @staticmethod
     def get_srtm_elevation(latitude: float, longitude: float) -> Union[float, None]:
@@ -695,6 +697,7 @@ class GPSTrack(models.Model):
         if imported:
             # Only dump the tables once all files are imported
             cls.backup(GPSTrack())
+        return bool(imported)
 
 
 class GPSPoint(models.Model):
@@ -741,7 +744,7 @@ class GPSPoint(models.Model):
     @classmethod
     def load_data(cls):
         # The table has millions of points, loaddata takes very long and locks the database the whole time
-        backup_instance.load_database_dump(cls.table_name, bulk_model=cls)
+        return backup_instance.load_database_dump(cls.table_name, bulk_model=cls)
 
 
 class NoGoAreas(models.Model):
@@ -774,11 +777,13 @@ class NoGoAreas(models.Model):
             NoGoAreas.objects.filter(pk=cls.auto_whole_world).delete()
         except NoGoAreas.DoesNotExist:
             pass
-        backup_instance.load_database_dump(cls.table_name)
+        loaded = backup_instance.load_database_dump(cls.table_name)
         if NoGoAreas.objects.all().count() == 0:
             logger.warning(f"No no-go-area defined, hence will create one for the whole world")
             obj = NoGoAreas(name=cls.auto_whole_world, latitude=0., longitude=0, radius=40000.)
             obj.save()
+            loaded = True
+        return loaded
 
 
 class GeoLocateData(models.Model):
@@ -816,7 +821,8 @@ class GeoLocateData(models.Model):
     def load_data(cls):
         loaded_backup = backup_instance.load_database_dump(cls.table_name)
         if GeoLocateData.objects.all().count() == 0:
-            loaded_backup = backup_instance.load_backup_GeoLocateData_file_based()
+            loaded_backup |= backup_instance.load_backup_GeoLocateData_file_based()
+        return loaded_backup
 
 
 class PhotoData(models.Model):
@@ -985,9 +991,10 @@ class PhotoData(models.Model):
 
     @classmethod
     def load_data(cls):
-        backup_instance.load_database_dump(cls.table_name)
+        loaded = backup_instance.load_database_dump(cls.table_name)
         cls.store_files_in_static_folder()
         cls.fill_taken_at()
+        return loaded
 
     @classmethod
     def store_files_in_static_folder(cls):

@@ -12,6 +12,9 @@ logger = Logging.setup_logger(__name__)
 
 class BackgroundThread(threading.Thread):
     _instance = None
+    # The first run after startup logs "Finished loading data" even if nothing was loaded: deploy.py waits for
+    # this line to know that the container finished its startup data import
+    first_load_done = False
 
     def __init__(self, interval=60):
         super().__init__(daemon=True)
@@ -27,7 +30,8 @@ class BackgroundThread(threading.Thread):
 
     def run(self):
         while not self.stopped.wait(self.first_interval or self.interval):
-            self.load_data_if_new()
+            self.load_data_if_new(force_log=not self.first_load_done)
+            self.first_load_done = True
             self.first_interval = None
 
     def stop(self):
@@ -51,14 +55,16 @@ class BackgroundThread(threading.Thread):
         super().start()
 
     @staticmethod
-    def load_data_if_new():
+    def load_data_if_new(force_log: bool = False):
         from .models import (
             Bicycles, CycleRides, CycleWeeklySummary, CycleMonthlySummary, CycleYearlySummary, NoGoAreas,
             GPSFilesToIgnore, GPSTrack, GeoLocateData, PhotoData
         )
+        loaded_any = False
         for model in Bicycles, CycleRides, NoGoAreas, GPSFilesToIgnore, GPSTrack, GeoLocateData, PhotoData:
             try:
-                model.load_data()
+                # Returns whether data was loaded (a new/changed dump, imported files or created entries)
+                loaded_any |= bool(model.load_data())
             except EOFError as e:
                 logger.warning(f"File was not fully transferred?: {e}")
             except OperationalError as e:
@@ -70,7 +76,9 @@ class BackgroundThread(threading.Thread):
                     raise
         for summary in [CycleWeeklySummary, CycleMonthlySummary, CycleYearlySummary]:
             summary.update_fields()
-        logger.info("Finished loading data")
+        if loaded_any or force_log:
+            logger.info("Finished loading data")
+        return loaded_any
 
     def do_first_startup_tasks(self):
         from .models import PhotoData

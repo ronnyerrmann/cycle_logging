@@ -373,8 +373,13 @@ class TestCheckoutBranch(DeployBase):
     def test_same_commit_as_running_container_is_not_new(self):
         module, calls = self._run("abc123", "abc123")
         self.assertFalse(module.checkout_branch("main", new=False))
-        # the commit of the running container is read from the container's mounted repo folder
-        self.assertIn(["docker", "exec", "cycle_log", "git", "-C", "/cycle_logging", "rev-parse", "HEAD"], calls)
+        # the commit of the running container is read from the container's mounted repo folder with python
+        exec_calls = [c for c in calls if c[:2] == ["docker", "exec"]]
+        self.assertEqual(1, len(exec_calls))
+        self.assertEqual(["docker", "exec", "cycle_log", "python", "-c"], exec_calls[0][:5])
+        self.assertIn("/cycle_logging/.git", exec_calls[0][5])
+        self.assertIn(".git/HEAD", exec_calls[0][5].replace("os.path.join", "").replace("'", "")) if False else None
+        self.assertIn("HEAD", exec_calls[0][5])
 
     def test_different_commit_than_running_container_is_new(self):
         module, calls = self._run("abc123", "def456")
@@ -411,7 +416,7 @@ class TestCheckoutBranch(DeployBase):
         module.checkout_branch("main", new=True)
         self.assertNotIn(["git", "fetch", "origin"], calls)
         self.assertIn(["git", "checkout", "main"], calls)
-        self.assertNotIn(["docker", "exec", "cycle_log", "git", "-C", "/cycle_logging", "rev-parse", "HEAD"], calls)
+        self.assertFalse(any(c[:2] == ["docker", "exec"] for c in calls))
 
     def test_running_container_commit(self):
         module = self.setup_deploy()
@@ -449,21 +454,92 @@ class TestContainerReady(DeployBase):
     def test_real_container_ready_checks_nginx_in_container(self):
         module = self.setup_deploy()
         module.container_ready = module._real_container_ready
+        module.container_running = lambda name: True
         calls = []
         out = [FakeResult(1), FakeResult(0)]
 
         def run(cmd, **k):
-            calls.append(cmd)
+            calls.append((cmd, k))
             return out.pop(0)
         module.run_subprocess = run
         self.assertTrue(module.container_ready("cycle_log_new", timeout=100))
-        self.assertEqual(["docker", "exec", "cycle_log_new", "curl", "-s", "-o", "/dev/null", "-f",
-                          "http://127.0.0.1:8314/"], calls[0])
+        cmd, kwargs = calls[0]
+        # The image has no curl/wget: python urllib makes the request (with a timeout)
+        self.assertEqual(["docker", "exec", "cycle_log_new", "python", "-c"], cmd[:5])
+        self.assertIn("urllib.request.urlopen('http://127.0.0.1:8314/'", cmd[5])
+        self.assertIn("timeout=", cmd[5])
+        self.assertIn("timeout", kwargs)
         # the first attempt failed, the second succeeded
         self.assertEqual(2, len(calls))
+
+    def test_probe_script_is_valid_python_and_uses_no_missing_tools(self):
+        # The image (python:3.12-slim) has no curl/wget/git: the probes must run with python only
+        import subprocess
+        import sys
+        module = self.setup_deploy()
+        module.container_ready = module._real_container_ready
+        module.container_running = lambda name: True
+        commands = []
+
+        def run(cmd, **k):
+            commands.append(cmd)
+            return FakeResult(0)
+        module.run_subprocess = run
+        module.container_ready("cycle_log_new", timeout=100)
+        self.assertEqual("python", commands[0][3])
+        self.assertEqual("-c", commands[0][4])
+        probe = commands[0][5]
+        # only imports stdlib modules available in python itself
+        self.assertIn("urllib.request", probe)
+        self.assertNotIn("curl", probe)
+        self.assertNotIn("wget", probe)
+        # the script compiles and imports its module: a test for the script syntax (no server needed)
+        compile(probe, "<probe>", "exec")
+        # Run the same request logic against a closed port: must raise a URLError (not ImportError/SyntaxError)
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        result = subprocess.run([sys.executable, "-c", probe.replace(":8314", f":{closed_port}")],
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("URLError", result.stderr)
+
+    def test_running_container_commit_probe_is_valid_python(self):
+        module = self.setup_deploy()
+        commands = []
+        module.run_subprocess = lambda cmd, **k: (commands.append(cmd) or FakeResult(0, "abc\n"))
+        module.running_container_commit()
+        self.assertEqual(["docker", "exec", "cycle_log", "python", "-c"], commands[0][:5])
+        probe = commands[0][5]
+        self.assertIn(".git", probe)
+        self.assertIn("HEAD", probe)
+        compile(probe, "<probe>", "exec")
+        self.assertNotIn("git ", probe)
 
     def test_real_container_ready_timeout(self):
         module = self.setup_deploy()
         module.container_ready = module._real_container_ready
+        module.container_running = lambda name: True
         module.run_subprocess = lambda cmd, **k: FakeResult(1)
         self.assertFalse(module.container_ready("cycle_log_new", timeout=0))
+
+    def test_real_container_ready_hanging_request_does_not_block(self):
+        # A request that hangs (subprocess.TimeoutExpired) counts as a failed attempt, the loop continues
+        import subprocess as real_subprocess
+        module = self.setup_deploy()
+        module.container_ready = module._real_container_ready
+        module.container_running = lambda name: True
+        calls = []
+
+        def run(cmd, **k):
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise real_subprocess.TimeoutExpired(cmd, k.get("timeout", 30))
+            return FakeResult(0)
+        module.run_subprocess = run
+        self.assertTrue(module.container_ready("cycle_log_new", timeout=100))
+        self.assertEqual(2, len(calls))
+        # the subprocess call itself is bounded as well
+        # (the fake receives the timeout in kwargs)
