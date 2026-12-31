@@ -72,7 +72,8 @@ class DeployBase(unittest.TestCase):
         }
 
     def setup_deploy(self, results=None, on_command=None, ready=None, import_done=None,
-                     old_running=True, new_running=False, new_commit=True):
+                     old_running=True, new_running=False, new_commit=True,
+                     container_commit=None, current_commit=None):
         """ Loads the definitions of deploy.py as a module with a fake subprocess and docker state """
         source = read_deploy_source()
         cut = source.index("def main():")
@@ -82,6 +83,7 @@ class DeployBase(unittest.TestCase):
         module = types.ModuleType("deploy_under_test")
         exec(compile(source, DEPLOY_PATH, "exec"), module.__dict__)
         module._real_run_subprocess = module.run_subprocess
+        module._real_container_commit = module.running_container_commit
         fake = FakeRun(results, on_command)
         module.run_subprocess = fake
         module.POLL_INTERVAL_S = 0
@@ -99,10 +101,15 @@ class DeployBase(unittest.TestCase):
         module._real_container_ready = module.container_ready
         module.container_ready = ready if ready is not None else (lambda container, timeout=None: True)
         module.data_import_done = import_done if import_done is not None else (lambda container, timeout=None: True)
-        module._real_checkout = module.checkout_branch
-        module.checkout_branch = (lambda branch, new: True) if new_commit else (lambda branch, new: False)
         module._fake = fake
         module._state = state
+        module._new_commit = new_commit
+        # deploy() compares git_head() with the running container's commit
+        default_container_commit = "abc123" if new_commit is False else "000000"
+        default_current_commit = "abc123" if new_commit is False else "ffffff"
+        module.running_container_commit = lambda: (container_commit if container_commit is not None
+                                                  else (default_container_commit if old_running else None))
+        module.git_head = lambda: (current_commit if current_commit is not None else default_current_commit)
         return module
 
     def cmds(self, module):
@@ -121,20 +128,28 @@ class TestNoNewCommit(DeployBase):
         cmds = self.cmds(module)
         self.assertFalse(any(len(c) > 1 and c[1] in ("build", "run", "kill", "rename") for c in cmds))
 
-    def test_starts_stopped_container(self):
-        module = self.setup_deploy(new_commit=False, old_running=False,
-                                   results=[FakeResult(0, "cycle_django:cycle_django_20260101_000000\n")])
+    def test_stopped_container_builds_and_starts(self):
+        # No running container: its commit is unknown -> a new image is built and started
+        module = self.setup_deploy(new_commit=False, old_running=False)
         module.deploy("main", new=False)
         cmds = self.cmds(module)
         runs = [c for c in cmds if len(c) > 1 and c[1] == "run"]
         self.assertEqual(1, len(runs))
-        self.assertIn("cycle_django_20260101_000000", runs[0])
         self.assertIn("8314:8314", runs[0])
-        self.assertFalse(any(len(c) > 1 and c[1] == "build" for c in cmds))
+        self.assertTrue(any(len(c) > 1 and c[1] == "build" for c in cmds))
+
+    def test_starts_last_image_when_no_container_and_no_image_lookup(self):
+        module = self.setup_deploy(new_commit=False, old_running=False,
+                                   results=[FakeResult(0, "cycle_django:cycle_django_20260101_000000\n")])
+        module.start_if_not_running()
+        cmds = self.cmds(module)
+        runs = [c for c in cmds if len(c) > 1 and c[1] == "run"]
+        self.assertEqual(1, len(runs))
+        self.assertIn("cycle_django_20260101_000000", runs[0])
 
     def test_starts_nothing_without_image(self):
         module = self.setup_deploy(new_commit=False, old_running=False, results=[FakeResult(0, "")])
-        module.deploy("main", new=False)
+        module.start_if_not_running()
         self.assertFalse(any(len(c) > 1 and c[1] == "run" for c in self.cmds(module)))
 
 
@@ -345,85 +360,92 @@ class TestHelpers(DeployBase):
         self.assertIn("cycle_log_new", cmd)
 
 
-class TestCheckoutBranch(DeployBase):
+class TestCommitComparison(DeployBase):
     """ "New" means the checked out commit differs from the commit of the running container """
 
-    def _real(self):
-        module = self.setup_deploy()
-        module.checkout_branch = module._real_checkout
-        return module
-
-    def _run(self, container_commit, new_commit, running=True):
-        module = self._real()
-        module.container_running = lambda name: running
+    def _run(self, container_commit, current_commit, running=True, new=False):
+        module = self.setup_deploy(container_commit=container_commit, current_commit=current_commit,
+                                   old_running=running)
         calls = []
+        real_run = module.run_subprocess
 
         def run(cmd, **k):
             calls.append(cmd)
-            if cmd[:2] == ["docker", "exec"]:
-                if container_commit is None:
-                    return FakeResult(1, "", "no such container")
-                return FakeResult(0, container_commit + "\n")
-            if cmd[:2] == ["git", "rev-parse"]:
-                return FakeResult(0, new_commit + "\n")
-            return FakeResult(0)
+            return real_run(cmd, **k)
         module.run_subprocess = run
+        module.deploy("main", new)
         return module, calls
 
     def test_same_commit_as_running_container_is_not_new(self):
         module, calls = self._run("abc123", "abc123")
-        self.assertFalse(module.checkout_branch("main", new=False))
-        # the commit of the running container is read from the container's mounted repo folder with python
-        exec_calls = [c for c in calls if c[:2] == ["docker", "exec"]]
-        self.assertEqual(1, len(exec_calls))
-        self.assertEqual(["docker", "exec", "cycle_log", "python", "-c"], exec_calls[0][:5])
-        self.assertIn("/cycle_logging/.git", exec_calls[0][5])
-        self.assertIn(".git/HEAD", exec_calls[0][5].replace("os.path.join", "").replace("'", "")) if False else None
-        self.assertIn("HEAD", exec_calls[0][5])
+        cmds = self.cmds(module)
+        self.assertFalse(any(len(c) > 1 and c[1] == "build" for c in cmds))
+        self.assertFalse(any(len(c) > 1 and c[1] == "run" for c in cmds))
+        self.assertFalse(any(len(c) > 1 and c[1] == "kill" for c in cmds))
+
+    def test_same_commit_with_new_folder_is_not_new(self):
+        # A fresh clone (e.g. after the folder of the running container was renamed): the running container
+        # has the same commit -> no rebuild, no new container
+        module = self.setup_deploy(container_commit="abc123", current_commit="abc123", old_running=True)
+        module.deploy("main", new=True)
+        cmds = self.cmds(module)
+        self.assertFalse(any(len(c) > 1 and c[1] == "build" for c in cmds))
+        self.assertFalse(any(len(c) > 1 and c[1] == "run" for c in cmds))
 
     def test_different_commit_than_running_container_is_new(self):
         module, calls = self._run("abc123", "def456")
-        self.assertTrue(module.checkout_branch("main", new=False))
+        cmds = self.cmds(module)
+        self.assertTrue(any(len(c) > 1 and c[1] == "build" for c in cmds))
+        self.assertTrue(any(len(c) > 1 and c[1] == "run" for c in cmds))
 
     def test_no_running_container_counts_as_new(self):
         module, calls = self._run(None, "def456", running=False)
-        self.assertTrue(module.checkout_branch("main", new=False))
+        cmds = self.cmds(module)
+        self.assertTrue(any(len(c) > 1 and c[1] == "build" for c in cmds))
 
     def test_unknown_container_commit_counts_as_new(self):
         module, calls = self._run(None, "def456")
-        self.assertTrue(module.checkout_branch("main", new=False))
+        cmds = self.cmds(module)
+        # container runs, but its commit is unknown -> deploy to be safe
+        self.assertTrue(any(len(c) > 1 and c[1] == "build" for c in cmds))
 
-    def test_fresh_clone_always_new(self):
-        module = self._real()
-        module.run_subprocess = lambda cmd, **k: FakeResult(0, "abc\n")
-        self.assertTrue(module.checkout_branch("main", new=True))
+    def test_unknown_current_commit_counts_as_new(self):
+        module, calls = self._run("abc123", None)
+        cmds = self.cmds(module)
+        self.assertTrue(any(len(c) > 1 and c[1] == "build" for c in cmds))
 
     def test_fetches_branch_before_checkout(self):
         module, calls = self._run("abc123", "abc123")
-        module.checkout_branch("feature", new=False)
         self.assertIn(["git", "fetch", "origin"], calls)
-        self.assertIn(["git", "checkout", "feature"], calls)
-        self.assertIn(["git", "reset", "--hard", "origin/feature"], calls)
+        self.assertIn(["git", "checkout", "main"], calls)
+        self.assertIn(["git", "reset", "--hard", "origin/main"], calls)
 
     def test_fresh_clone_does_not_fetch(self):
-        module = self._real()
-        calls = []
-
-        def run(cmd, **k):
-            calls.append(cmd)
-            return FakeResult(0)
-        module.run_subprocess = run
-        module.checkout_branch("main", new=True)
+        module, calls = self._run("abc123", "abc123", new=True)
         self.assertNotIn(["git", "fetch", "origin"], calls)
         self.assertIn(["git", "checkout", "main"], calls)
-        self.assertFalse(any(c[:2] == ["docker", "exec"] for c in calls))
+        self.assertNotIn(["git", "reset", "--hard", "origin/main"], calls)
 
     def test_running_container_commit(self):
         module = self.setup_deploy()
+        module.running_container_commit = module._real_container_commit
         module.run_subprocess = lambda cmd, **k: FakeResult(0, "abc123\n")
         self.assertEqual("abc123", module.running_container_commit())
         module.run_subprocess = lambda cmd, **k: FakeResult(1, "", "error")
         self.assertIsNone(module.running_container_commit())
+
+    def test_running_container_commit_probe_is_valid_python(self):
+        module = self.setup_deploy()
+        module.running_container_commit = module._real_container_commit
+        commands = []
+        module.run_subprocess = lambda cmd, **k: (commands.append(cmd) or FakeResult(0, "abc\n"))
+        module.running_container_commit()
+        self.assertEqual(["docker", "exec", "cycle_log", "python", "-c"], commands[0][:5])
+        probe = commands[0][5]
+        self.assertIn(".git", probe)
+        self.assertIn("HEAD", probe)
+        compile(probe, "<probe>", "exec")
+        self.assertNotIn("git ", probe)
 
 
 class TestImportDoneMarkerMatchesBackground(DeployBase):
@@ -505,18 +527,6 @@ class TestContainerReady(DeployBase):
                                 capture_output=True, text=True, timeout=30)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("URLError", result.stderr)
-
-    def test_running_container_commit_probe_is_valid_python(self):
-        module = self.setup_deploy()
-        commands = []
-        module.run_subprocess = lambda cmd, **k: (commands.append(cmd) or FakeResult(0, "abc\n"))
-        module.running_container_commit()
-        self.assertEqual(["docker", "exec", "cycle_log", "python", "-c"], commands[0][:5])
-        probe = commands[0][5]
-        self.assertIn(".git", probe)
-        self.assertIn("HEAD", probe)
-        compile(probe, "<probe>", "exec")
-        self.assertNotIn("git ", probe)
 
     def test_real_container_ready_timeout(self):
         module = self.setup_deploy()

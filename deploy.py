@@ -72,7 +72,7 @@ cycle_path = CYCLE_BASE_PATH + "_" + datetime.today().strftime("%Y_%m_%d")
 def run_subprocess(cmd, **kwargs):
     """ Runs a command and prints it.
     Everything runs through here, so tests can replace subprocess without touching the real module """
-    print("Run command: " + " ".join(cmd), flush=True)
+    print("Run command: " + " ".join(cmd).replace('\n', ' \\n '), flush=True)
     return subprocess.run(cmd, **kwargs)
 
 
@@ -199,24 +199,6 @@ def running_container_commit():
     return result.stdout.strip() or None
 
 
-def checkout_branch(branch, new):
-    """ Fetches (except on a fresh clone) and checks out the branch at origin.
-    Returns whether there is a new commit compared to the running container (a fresh clone always counts
-    as new, and so does a new commit when no container is running or its commit is unknown) """
-    if not new:
-        container_commit = running_container_commit() if container_running(CONTAINER_NAME) else None
-        run_subprocess(["git", "fetch", "origin"])
-    else:
-        container_commit = None
-    run_subprocess(["git", "checkout", branch])
-    if not new:
-        run_subprocess(["git", "reset", "--hard", f"origin/{branch}"])
-    if container_commit is None:
-        return True
-    current_commit = git_head()
-    return current_commit is None or current_commit != container_commit
-
-
 def start_container(docker_tag, host_port=PROD_PORT, name=CONTAINER_NAME):
     return run_subprocess(docker_run_cmd(docker_tag, host_port, name))
 
@@ -288,9 +270,22 @@ def clean_old_install_folders():
 
 
 def deploy(branch, new):
-    has_new_commit = checkout_branch(branch, new) if not new else True
+    """ Deploys the branch. A new install (clone) or a different commit than the running container builds and
+    swaps in the new container; otherwise only checks that the container is running. """
+    container_commit = running_container_commit() if container_running(CONTAINER_NAME) else None
+    if not new:
+        run_subprocess(["git", "fetch", "origin"])
+    run_subprocess(["git", "checkout", branch])
+    if not new:
+        run_subprocess(["git", "reset", "--hard", f"origin/{branch}"])
+    current_commit = git_head()
+    has_new_commit = True
+    if current_commit and container_commit:
+        # Same commit as the running container: nothing to build (also for a fresh clone of that commit)
+        has_new_commit = current_commit != container_commit
     if not has_new_commit:
-        print("No new commit on the branch: only check the container", flush=True)
+        print(f"No new commit on the branch ({current_commit[:8]} is running): only check the container",
+              flush=True)
         start_if_not_running()
         return
 
