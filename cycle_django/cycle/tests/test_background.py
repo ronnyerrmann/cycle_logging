@@ -174,10 +174,6 @@ class TestStart(SimpleTestCase):
         self._thread_start = patch.object(threading.Thread, 'start')
         self.thread_start = self._thread_start.start()
         self.addCleanup(self._thread_start.stop)
-        # Don't run do_first_startup_tasks via __new__ during creation
-        self._startup = patch.object(BackgroundThread, 'do_first_startup_tasks')
-        self._startup.start()
-        self.addCleanup(self._startup.stop)
 
     def _make_thread(self):
         thread = object.__new__(BackgroundThread)
@@ -185,6 +181,7 @@ class TestStart(SimpleTestCase):
         thread.interval = 60
         thread.first_interval = None
         thread.stopped = threading.Event()
+        thread.startup_tasks_done = True
         return thread
 
     def test_starts_and_writes_pid(self):
@@ -241,10 +238,9 @@ class TestSingleton(SimpleTestCase):
         original = BackgroundThread._instance
         BackgroundThread._instance = None
         try:
-            with patch.object(BackgroundThread, 'do_first_startup_tasks'):
-                a = BackgroundThread()
-                b = BackgroundThread()
-                self.assertIs(a, b)
+            a = BackgroundThread()
+            b = BackgroundThread()
+            self.assertIs(a, b)
         finally:
             BackgroundThread._instance = original
 
@@ -267,6 +263,8 @@ class TestRun(SimpleTestCase):
         thread.stopped = MagicMock()
         thread.stopped.wait.side_effect = fake_wait
         thread.load_data_if_new = MagicMock()
+        thread.startup_tasks_done = False
+        thread.do_first_startup_tasks = MagicMock()
 
         old_first_done = BackgroundThread.first_load_done
         BackgroundThread.first_load_done = False
@@ -277,6 +275,31 @@ class TestRun(SimpleTestCase):
 
         self.assertEqual(60, thread.interval)
         self.assertIsNone(thread.first_interval)
+        # the database tasks only run in the first pass, not in ready() (app registry not ready yet)
+        thread.do_first_startup_tasks.assert_called_once_with()
         # first run: force_log so deploy.py sees the "finished loading" line even without loaded data
         thread.load_data_if_new.assert_called_once_with(force_log=True)
         self.assertEqual([5, 60], [c.args[0] for c in thread.stopped.wait.call_args_list])
+
+    def test_startup_tasks_run_before_loading_data(self):
+        thread = object.__new__(BackgroundThread)
+        thread.interval = 60
+        thread.first_interval = 1
+        waits = iter([0])
+
+        def fake_wait(_timeout):
+            try:
+                next(waits)
+                return False
+            except StopIteration:
+                return True
+
+        thread.stopped = MagicMock()
+        thread.stopped.wait.side_effect = fake_wait
+        calls = []
+        thread.do_first_startup_tasks = MagicMock(side_effect=lambda: calls.append('startup'))
+        thread.load_data_if_new = MagicMock(side_effect=lambda **kwargs: calls.append('load'))
+        thread.startup_tasks_done = False
+        thread.run()
+        self.assertEqual(['startup', 'load'], calls)
+        self.assertTrue(thread.startup_tasks_done)

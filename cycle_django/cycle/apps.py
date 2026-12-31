@@ -24,9 +24,10 @@ class CycleConfig(AppConfig):
         if is_reloader_parent:
             return
         if 'makemigrations' not in sys.argv and 'migrate' not in sys.argv and 'collectstatic' not in sys.argv:
-            self.add_superuser()
-            self.add_bicycle_if_none()
-            # more tasks are done in background.do_first_startup_tasks
+            # start() runs the database tasks (add_superuser, add_bicycle_if_none, ...) in the background thread:
+            # ready() is called while the app registry is still being populated, so querying the database here
+            # is discouraged by Django (RuntimeWarning: Accessing the database during app initialization).
+            # The first run happens after first_interval=1, so the database is ready by then.
             background_thread = BackgroundThread()
             background_thread.start(first_interval=1)
             atexit.register(background_thread.stop)

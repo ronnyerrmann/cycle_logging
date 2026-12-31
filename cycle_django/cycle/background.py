@@ -21,7 +21,10 @@ class BackgroundThread(threading.Thread):
         self.interval = interval
         self.first_interval = None
         self.stopped = threading.Event()
-        self.do_first_startup_tasks()
+        # Database tasks run in the background thread (run() on the first pass), not here: __init__ is called
+        # from AppConfig.ready() while the app registry is not ready yet; Django warns about database access
+        # during app initialization
+        self.startup_tasks_done = False
 
     def __new__(cls):
         if cls._instance is None:
@@ -30,6 +33,9 @@ class BackgroundThread(threading.Thread):
 
     def run(self):
         while not self.stopped.wait(self.first_interval or self.interval):
+            if not self.startup_tasks_done:
+                self.do_first_startup_tasks()
+                self.startup_tasks_done = True
             self.load_data_if_new(force_log=not self.first_load_done)
             self.first_load_done = True
             self.first_interval = None
@@ -81,6 +87,17 @@ class BackgroundThread(threading.Thread):
         return loaded_any
 
     def do_first_startup_tasks(self):
+        from .import apps
+        from django.db.utils import OperationalError
+        # Same as before, but now in the background thread, after the app registry is ready
+        for add in (apps.CycleConfig.add_superuser, apps.CycleConfig.add_bicycle_if_none):
+            try:
+                add()
+            except OperationalError as e:
+                if str(e).startswith("no such table: "):
+                    logger.warning(f"Couldn't check for {add.__name__}: {e}")
+                else:
+                    raise
         from .models import PhotoData
         PhotoData.store_files_in_static_folder()
         self.link_tiles_folder()
