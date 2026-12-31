@@ -603,7 +603,7 @@ def shown_area(coords: Dict) -> list:
     :param coords: {'zoom', 'cenLat', 'cenLng'} from read_GpsDateRangeForm
     """
     delta_lat = 0.5 * 10**((coords['zoom'] - 9.5) / -3.2)
-    delta_lon = delta_lat / sin(radians(coords['cenLat']))
+    delta_lon = delta_lat / cos(radians(coords['cenLat']))
     return [coords['cenLat'] - delta_lat, coords['cenLat'] + delta_lat,
             coords['cenLng'] - delta_lon, coords['cenLng'] + delta_lon]
 
@@ -931,7 +931,7 @@ def analyse_gps_data_sets(
     max_lon = float(all_df['Longitudes_deg'].max())
     min_lon = float(all_df['Longitudes_deg'].min())
     map_center = [0.5 * (min_lat + max_lat), 0.5 * (min_lon + max_lon)]
-    zoom = int(round(-3.2 * log10(max(max_lat - min_lat, (max_lon - min_lon) * sin(radians(map_center[0])))) + 8.9))
+    zoom = int(round(-3.2 * log10(max(max_lat - min_lat, (max_lon - min_lon) * cos(radians(map_center[0])))) + 8.9))
     context['center'] = map_center
     context['zoom'] = zoom
     context['min_max_coords'] = [min_lat, max_lat, min_lon, max_lon]
