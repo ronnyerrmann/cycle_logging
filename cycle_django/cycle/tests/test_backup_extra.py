@@ -21,6 +21,21 @@ from cycle.models import Bicycles, CycleRides, GeoLocateData, GPSPoint, GPSTrack
 MODULE_PATH = "cycle.backup."
 
 
+_backup_patcher = None
+
+
+def setUpModule():
+    # Saving models in tests writes (real) backups (also the json dumps) into the backup folder:
+    # don't touch the real backup files
+    global _backup_patcher
+    _backup_patcher = patch('cycle.models.backup_instance.backup_table', MagicMock())
+    _backup_patcher.start()
+
+
+def tearDownModule():
+    _backup_patcher.stop()
+
+
 class BackupFolderTestCase(TestCase):
 
     def setUp(self):
