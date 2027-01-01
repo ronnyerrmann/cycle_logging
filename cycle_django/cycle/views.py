@@ -2,7 +2,7 @@ import abc
 import copy
 import datetime
 import json
-from math import log10, radians, sin, cos, acos
+from math import log10, radians, sin, cos, acos, isfinite
 import numpy as np
 import os
 import pandas
@@ -1047,14 +1047,26 @@ def thumbnail_view(request, filename=None):
     return response
 
 
+def _parse_hours(value) -> float:
+    """ Time shift in hours from a request parameter, 0 if missing or invalid """
+    try:
+        hours = float(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return hours if isfinite(hours) else 0
+
+
 def photo_position_view(request):
     """ Lookup for the admin photo form (new photo): the time the photo was taken (from the EXIF data) and the
     position of the GPS point closest in time, if it's within PhotoData.position_max_gps_seconds of the photo.
+    The optional 'hours' parameter shifts the photo time by that many hours (time shift of a camera clock in
+    another time zone, fractions allowed); the shifted time is the UTC time the photo will be stored with.
     Returns JSON: {'found': bool, 'lat': ..., 'lon': ..., 'taken_at': unix time or null, 'seconds': difference,
     'message': text to show to the user} """
     if not request.user.is_superuser:
         return JsonResponse({'found': False, 'message': 'Not allowed'}, status=403)
     result = {'found': False, 'taken_at': None, 'message': ''}
+    shift_hours = _parse_hours(request.GET.get('hours', 0))
     filename = request.GET.get('filename', '').strip()
     # Same minimum length as for adding a photo in the admin form
     if len(filename.replace(' ', '')) > 6:
@@ -1062,7 +1074,7 @@ def photo_position_view(request):
         if not full_filename:
             result['message'] = f'File {filename} not found: position lookup not possible'
         else:
-            taken_at = PhotoData.exif_taken_at(full_filename)
+            taken_at = PhotoData.shift_taken_at(PhotoData.exif_taken_at(full_filename), shift_hours)
             result['taken_at'] = taken_at
             if taken_at is None:
                 result['message'] = 'No time in the EXIF data of the photo: position lookup not possible'
@@ -1116,9 +1128,19 @@ def add_places_admin_view(request):
                     obj.save()
             elif key.startswith('photo'):
                 key = key[5:]
-                [filename, desc, lat, lon] = value.split('@')
+                parts = value.split('@')
+                filename, desc, lat, lon = parts[:4]
+                # Optional total time shift in hours from the EXIF wall clock time (empty/absent = no change):
+                # the photo time in taken_at is always UTC, the shifted EXIF time becomes taken_at
+                shift_hours = _parse_hours(parts[4]) if len(parts) > 4 else None
                 for obj in photos:
                     if key == obj.identifier:
+                        if shift_hours:
+                            # The shift is given relative to the EXIF time: recompute taken_at from the EXIF time
+                            full_filename = photoStorage.full_fillname_or_false(filename) or obj.full_filename
+                            exif_taken_at = PhotoData.exif_taken_at(full_filename) if full_filename else None
+                            if exif_taken_at is not None:
+                                obj.taken_at = PhotoData.shift_taken_at(exif_taken_at, shift_hours)
                         obj.filename = filename
                         obj.description = desc
                         obj.latitude = lat
@@ -1126,12 +1148,15 @@ def add_places_admin_view(request):
                         obj.save()
                         break
                 else:
-                    if photoStorage.full_fillname_or_false(filename):
+                    full_filename = photoStorage.full_fillname_or_false(filename)
+                    if full_filename:
                         obj = PhotoData(
                             filename=filename, description=desc, latitude=lat, longitude=lon,
                             thumbnail=photoStorage.create_thumbnail(filename)
                         )
-                        obj.save()
+                        if shift_hours:
+                            obj.taken_at = PhotoData.shift_taken_at(PhotoData.exif_taken_at(full_filename), shift_hours)
+                        obj.save()  # taken_at stays what was set, save() only computes it when None
                     else:
                         logger.warning(
                             f"No file found for {filename}, description was: {desc}, lat/lon: {lat}/{lon}"

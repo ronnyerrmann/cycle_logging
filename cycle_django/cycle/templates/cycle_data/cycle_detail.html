@@ -99,6 +99,8 @@
             <input type="text" id="filename" name="photofilename" required>
             <label for="description">Description:</label>
             <input type="text" id="description" name="photoDescription" required>
+            <label for="photoTimeShift" title="Hours added to the EXIF time to get UTC: -1 when the camera clock was set to MEST/CEST (UTC+2) but the EXIF has no time zone">Time shift (h):</label>
+            <input type="number" id="photoTimeShift" step="any" value="0" size="5" title="Hours added to the EXIF time to get UTC, fractions allowed">
             <button type="button" id="addUpdatePhotoButton">Add</button>
             <button type="button" id="cancelPhotoButton">Cancel</button>
             <input type="text" id="identifierInputPhoto" name="identifierPhoto" disabled size="0">
@@ -373,11 +375,13 @@
               document.getElementById('identifierInputPhoto').value = identifier;
               const latLon = markersMapPhotos[identifier].marker.getLatLng();
               origMarkersPhotos[identifier] = [filename, description, latLon.lat, latLon.lng];
+              setPhotoTimeShift();
             });
           }
 
           function RestoreMarkerPhoto(identifier) {
             [filename, description, lat, lon] = origMarkersPhotos[identifier];
+            setPhotoTimeShift();
             AddNewMarkerPhoto(filename, description, lat, lon, identifier);
           }
 
@@ -386,6 +390,24 @@
           let photoPositionSeq = 0;
           let photoPositionTimer = null;
           let photoPositionAbort = null;
+
+          // Time shift in hours from the EXIF clock to UTC, sent with the photo so taken_at is stored in UTC.
+          // The shift the user entered stays the current shift until it is changed or the page is reloaded:
+          // it is the shift of every photo, the field is always filled with it (it's not per photo).
+          let currentTimeShift = 0;
+
+          function currentPhotoTimeShift() {
+            const value = document.getElementById('photoTimeShift').value.trim();
+            if (value === '') {
+              return currentTimeShift;
+            }
+            const hours = parseFloat(value);
+            return isFinite(hours) ? hours : currentTimeShift;
+          }
+
+          function setPhotoTimeShift() {
+            document.getElementById('photoTimeShift').value = currentTimeShift;
+          }
 
           function setPhotoPositionMessage(text) {
             document.getElementById('photoPositionMessage').textContent = text;
@@ -423,7 +445,8 @@
             photoPositionAbort = new AbortController();
             const startLatLng = markersMapPhotos['New'].marker.getLatLng();
             setPhotoPositionMessage('Looking up position...');
-            fetch('{% url 'photo_position' %}?filename=' + encodeURIComponent(filename), {
+            fetch('{% url 'photo_position' %}?filename=' + encodeURIComponent(filename)
+                  + '&hours=' + encodeURIComponent(currentPhotoTimeShift()), {
               signal: photoPositionAbort.signal,
             })
               .then(response => response.json())
@@ -439,14 +462,15 @@
                 if (!markerObj) {
                   return;
                 }
-                // The user may have moved the marker while the lookup was running: keep the user's position
+                // The user may have moved the marker or changed the time shift while the lookup was running:
+                // keep what the user set
                 const currentLatLng = markerObj.marker.getLatLng();
-                if (currentLatLng.equals(startLatLng)) {
-                  AddNewMarkerPhoto(markerObj.filename, markerObj.description, data.lat, data.lon, 'New');
-                } else {
+                if (!currentLatLng.equals(startLatLng)) {
                   setPhotoPositionMessage('Position from GPS not used, the marker was already moved');
                   return;
                 }
+                // Only move the marker (not AddNewMarkerPhoto), so the time shift used for this lookup is kept
+                markerObj.marker.setLatLng(L.latLng(data.lat, data.lon));
                 setPhotoPositionMessage(data.message);
               })
               .catch(error => {
@@ -459,6 +483,23 @@
           }
 
           document.getElementById('filename').addEventListener('input', function () {
+            if (document.getElementById('identifierInputPhoto').value === 'New') {
+              setPhotoTimeShift();     // the shift stays the one the user entered
+            }
+            cancelPhotoPositionLookup();
+            photoPositionTimer = setTimeout(function () {
+              photoPositionTimer = null;
+              lookupPhotoPosition();
+            }, 350);
+          });
+
+          // Changing the time shift sets the shift for the following photos; it redoes the position lookup of a
+          // new photo with the shifted (UTC) photo time
+          document.getElementById('photoTimeShift').addEventListener('input', function () {
+            currentTimeShift = currentPhotoTimeShift();
+            if (document.getElementById('identifierInputPhoto').value !== 'New') {
+              return;   // editing an existing photo keeps its position
+            }
             cancelPhotoPositionLookup();
             photoPositionTimer = setTimeout(function () {
               photoPositionTimer = null;
@@ -479,6 +520,7 @@
             document.getElementById('addUpdatePhotoButton').textContent = 'Add';
             document.getElementById('photoFormDiv').style.display = 'block';
             document.getElementById('identifierInputPhoto').value = 'New';
+            setPhotoTimeShift();
             const latitude = map.getCenter().lat;
             const longitude = map.getCenter().lng;
             AddNewMarkerPhoto('New', '', latitude, longitude);
@@ -495,6 +537,7 @@
             document.getElementById('addNewPhoto').disabled = false;
             document.getElementById('photoFormDiv').style.display = 'none';
             document.getElementById('photoForm').reset();
+            setPhotoTimeShift();
           });
 
           document.getElementById('addUpdatePhotoButton').addEventListener('click', function () {
@@ -509,12 +552,16 @@
                   map.removeLayer(markersMapPhotos['New'].marker);
                 }
                 AddNewMarkerPhoto(filename, desc, latLon.lat, latLon.lng, identifier)
-                updatedMarkersPhotos[identifier] = [filename, desc, latLon.lat, latLon.lng];
+                // Time shift in hours is sent as the 5th value: the server stores taken_at (UTC) shifted by it
+                const timeShift = currentPhotoTimeShift();
+                updatedMarkersPhotos[identifier] = [filename, desc, latLon.lat, latLon.lng, timeShift];
+                currentTimeShift = timeShift;     // stays the shift, also for the following photos
                 cancelPhotoPositionLookup();
-                // After adding, reset and hide the form
+                // After adding, reset and hide the form; the shift stays set
                 document.getElementById('addNewPhoto').disabled = false;
                 document.getElementById('photoFormDiv').style.display = 'none';
                 document.getElementById('photoForm').reset();
+                setPhotoTimeShift();
               } else {
                 console.log('name must contain at least 6 characters, got',  filename.replace(/ /g, "").length);
               }

@@ -805,6 +805,27 @@ class TestAddPlacesAdminView(TestCase):
             self.client.get(reverse('add_places_admin'), {'photoNew': "missing.jpg@desc@7.0@8.0"})
         self.assertFalse(PhotoData.objects.filter(filename="missing.jpg").exists())
 
+    @patch('cycle.views.photoStorage.full_fillname_or_false', return_value='/pics/new.jpg')
+    @patch('cycle.views.photoStorage.create_thumbnail', return_value=b'THUMB')
+    def test_add_new_photo_with_time_shift(self, _thumb, _full):
+        """ The time shift is applied to the EXIF time and stored as taken_at (Unix time, UTC) """
+        self.client.force_login(self.admin)
+        exif_time = 1526644809    # 2018-05-18 12:00:09 UTC, EXIF without time zone taken as Europe/London time
+        with patch.object(PhotoData, 'exif_taken_at', return_value=exif_time):
+            self.client.get(reverse('add_places_admin'), {'photoNew': "new.jpg@desc@7.0@8.0@-1"})
+        photo = PhotoData.objects.get(filename="new.jpg")
+        self.assertEqual(exif_time - 3600, photo.taken_at)
+
+    def test_update_existing_photo_time_shift(self):
+        self.client.force_login(self.admin)
+        key = 'photo' + self.photo.identifier
+        exif_time = 1790000000
+        with patch('cycle.views.photoStorage.full_fillname_or_false', return_value='/pics/existing.jpg'), \
+                patch.object(PhotoData, 'exif_taken_at', return_value=exif_time):
+            self.client.get(reverse('add_places_admin'), {key: "existing.jpg@new desc@5.0@6.0@-1.5"})
+        self.photo.refresh_from_db()
+        self.assertEqual(exif_time - 5400, self.photo.taken_at)
+
 
 class TestPhotoPositionViewExtra(TestCase):
     """ Additional cases besides the ones in test_photo_position.py """

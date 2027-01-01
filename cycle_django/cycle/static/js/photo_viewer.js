@@ -302,7 +302,8 @@
     infoLines(photo) {
       const lines = [];
       if (photo.d) lines.push(photo.f);
-      lines.push(photo.t ? new Date(photo.t * 1000).toLocaleString() : 'time unknown');
+      // UTC like the GPS times (taken_at is stored in UTC), not converted to the browser's time zone
+      lines.push(photo.t ? new Date(photo.t * 1000).toLocaleString(undefined, { timeZone: 'UTC' }) + ' UTC' : 'time unknown');
       const sort = PhotoViewer.SORTS[this.sortKey];
       if (sort.usesAnchor && this.anchor.photo !== photo) {
         const bearing = Math.round(this.bearingFromAnchor(photo) * 180 / Math.PI);

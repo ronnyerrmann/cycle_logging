@@ -889,6 +889,14 @@ class PhotoData(models.Model):
         if run_backup:
             self.backup()
 
+    @staticmethod
+    def shift_taken_at(taken_at: Union[None, int], shift_hours: float) -> Union[None, int]:
+        """ Unix time (UTC) shifted by shift_hours: for cameras whose clock was set to another time zone than the
+        one assumed for an EXIF time without zone (settings.TIME_ZONE or the offset in the EXIF) """
+        if taken_at is None:
+            return None
+        return taken_at + round(shift_hours * 3600)
+
     def delete(self, *args, **kwargs):
         super().delete(*args, **kwargs)
         self.backup()

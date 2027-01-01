@@ -117,6 +117,34 @@ class TestPhotoPositionView(TestCase):
         self.assertFalse(data['found'])
         self.assertIn('EXIF', data['message'])
 
+    @patch('cycle.views.photoStorage.full_fillname_or_false', return_value='/photos/IMG_0001.jpg')
+    @patch('cycle.models.PhotoData.exif_taken_at', return_value=1767261600)   # exactly the GPS point
+    def test_hours_shift_whole_hour(self, _exif, _full):
+        # 1 hour later there is no GPS point within 10 minutes
+        self.client.force_login(self.admin)
+        data = self.client.get(self.url, {'filename': 'IMG_0001.jpg', 'hours': '1'}).json()
+        self.assertFalse(data['found'])
+        self.assertEqual(data['taken_at'], 1767261600 + 3600)
+
+    @patch('cycle.views.photoStorage.full_fillname_or_false', return_value='/photos/IMG_0001.jpg')
+    @patch('cycle.models.PhotoData.exif_taken_at', return_value=1767261600 + 150)   # 30 s after the GPS point
+    def test_hours_shift_fraction_moves_position(self, _exif, _full):
+        # 0.01 h = 36 s: t0 + 150 s shifted by -0.01 h is t0 + 114 s, 6 s before the GPS point
+        self.client.force_login(self.admin)
+        data = self.client.get(self.url, {'filename': 'IMG_0001.jpg', 'hours': '-0.01'}).json()
+        self.assertTrue(data['found'])
+        self.assertEqual((data['lat'], data['lon'], data['seconds']), (51.5, -0.1, 6))
+        self.assertEqual(data['taken_at'], self.t0 + 114)
+
+    @patch('cycle.views.photoStorage.full_fillname_or_false', return_value='/photos/IMG_0001.jpg')
+    @patch('cycle.models.PhotoData.exif_taken_at', return_value=1767261600)
+    def test_invalid_hours_ignored(self, _exif, _full):
+        self.client.force_login(self.admin)
+        for value in ('abc', 'nan', 'inf'):
+            data = self.client.get(self.url, {'filename': 'IMG_0001.jpg', 'hours': value}).json()
+            self.assertTrue(data['found'], value)
+            self.assertEqual(data['taken_at'], 1767261600)
+
     @patch('cycle.views.photoStorage.full_fillname_or_false', return_value=False)
     def test_file_not_found(self, _full):
         self.client.force_login(self.admin)
