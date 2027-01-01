@@ -255,6 +255,14 @@ class Backup:
         # Model specific conversions, e.g. for values in old dumps that were stored in a different format
         model_converters = getattr(model, "dump_value_converters", {})
         converters = [(name, model_converters.get(name, convert), default) for name, convert, default in converters]
+        # Coordinates are stored rounded in the database, also round them when loading old dumps
+        lat_lon_fields = getattr(model, "lat_lon_fields", ())
+        converters = [
+            (name, (lambda value, convert=convert: convert(cycle.models.round_lat_lon(value)) if convert
+                    else cycle.models.round_lat_lon(value))
+             if name in lat_lon_fields else convert, default)
+            for name, convert, default in converters
+        ]
 
         quote = connection.ops.quote_name
         if natural_key_field is None:
@@ -411,6 +419,8 @@ class Backup:
                     radius = float(line[1])
                     lon = float(line[2])
                     lat = float(line[3])
+                    lat = cycle.models.round_lat_lon(lat)
+                    lon = cycle.models.round_lat_lon(lon)
                     try:
                         obj = cycle.models.GeoLocateData.objects.get(name=name, latitude=lat, longitude=lon)
                     except cycle.models.GeoLocateData.DoesNotExist:

@@ -66,6 +66,50 @@ def _get_duration_components_no_days(duration) -> Tuple[int, int, int, int, int]
 # Patch the django function
 django.utils.duration._get_duration_components = _get_duration_components_no_days
 
+# Number of decimal places lat/lon are stored with in the database
+# (5 decimals are ~1 m and reduce the size of the tables and backups a lot)
+LAT_LON_DECIMALS = 6
+LAT_LON_FIELDS = ('latitude', 'longitude')
+
+
+def round_lat_lon(value) -> Union[float, None]:
+    """ Round a latitude or longitude to LAT_LON_DECIMALS decimal places (None stays None) """
+    if value is None:
+        return None
+    return round(float(value), LAT_LON_DECIMALS)
+
+
+class LatLonManager(models.Manager):
+    """ Rounds latitude and longitude to LAT_LON_DECIMALS decimal places before saving, also for bulk_create and
+    update_or_create, so all coordinates are stored with the same precision """
+    lat_lon_fields = LAT_LON_FIELDS
+
+    @classmethod
+    def _round_instance(cls, obj):
+        for field in cls.lat_lon_fields:
+            if obj is not None and getattr(obj, field, None) is not None:
+                setattr(obj, field, round_lat_lon(getattr(obj, field)))
+
+    def create(self, **kwargs):
+        for field in self.lat_lon_fields:
+            if field in kwargs:
+                kwargs[field] = round_lat_lon(kwargs[field])
+        return super().create(**kwargs)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        for obj in objs:
+            self._round_instance(obj)
+        return super().bulk_create(objs, *args, **kwargs)
+
+    def update_or_create(self, defaults=None, create_defaults=None, **kwargs):
+        defaults = dict(defaults or {})
+        for field in self.lat_lon_fields:
+            if field in defaults:
+                defaults[field] = round_lat_lon(defaults[field])
+        kwargs = {k: round_lat_lon(v) if k in self.lat_lon_fields else v for k, v in kwargs.items()}
+        return super().update_or_create(defaults=defaults, create_defaults=create_defaults, **kwargs)
+
 
 class Bicycles(models.Model):
     id = models.AutoField(primary_key=True, help_text='Will be filled automatically')
@@ -698,8 +742,8 @@ class GPSTrack(models.Model):
                     GPSPoint(
                         track=track,
                         timestamp=int(row.Times),
-                        latitude=row.Latitude_deg,
-                        longitude=row.Longitude_deg,
+                        latitude=round_lat_lon(row.Latitude_deg),
+                        longitude=round_lat_lon(row.Longitude_deg),
                         elevation=to_int_or_none(row.Elevation),
                         ele_srtm=to_int_or_none(row.Elevation_srtm),
                         speed=None if np.isnan(row.Speed_5) else float(row.Speed_5),
@@ -729,6 +773,9 @@ class GPSPoint(models.Model):
 
     table_name = 'GPSPoint'
     fast_dump = True    # used by Backup.dump_database_table, dumpdata takes very long for millions of points
+
+    objects = LatLonManager()
+    lat_lon_fields = LAT_LON_FIELDS
 
     class Meta:
         ordering = ['timestamp', 'track']
@@ -770,6 +817,8 @@ class NoGoAreas(models.Model):
     auto_whole_world = "Auto whole world"
 
     table_name = 'NoGoAreas'
+    objects = LatLonManager()
+    lat_lon_fields = LAT_LON_FIELDS
 
     def backup(self):
         data_string = ""
@@ -779,6 +828,8 @@ class NoGoAreas(models.Model):
         backup_instance.backup_table(self.table_name, data_string.encode())
 
     def save(self, *args, **kwargs):
+        self.latitude = round_lat_lon(self.latitude)
+        self.longitude = round_lat_lon(self.longitude)
         super().save(*args, **kwargs)
         self.backup()
 
@@ -808,6 +859,8 @@ class GeoLocateData(models.Model):
     radius = models.FloatField()
 
     table_name = 'GeoLocateData'
+    objects = LatLonManager()
+    lat_lon_fields = LAT_LON_FIELDS
 
     class Meta:
         unique_together = (('name', 'latitude', 'longitude'),)
@@ -824,6 +877,8 @@ class GeoLocateData(models.Model):
         backup_instance.backup_table(self.table_name, data_string.encode())
 
     def save(self, *args, run_backup=True, **kwargs):
+        self.latitude = round_lat_lon(self.latitude)
+        self.longitude = round_lat_lon(self.longitude)
         super().save(*args, **kwargs)
         if run_backup:
             self.backup()
@@ -850,6 +905,8 @@ class PhotoData(models.Model):
     taken_at = models.IntegerField(null=True, blank=True, help_text="Unix time in seconds (UTC) the photo was taken")
 
     table_name = 'PhotoData'
+    objects = LatLonManager()
+    lat_lon_fields = LAT_LON_FIELDS
     # Photos for which no time could be found: don't search again every time the background task runs
     taken_at_not_found = set()
     # Maximum distance in km between the photo and a GPS point to use the time of the GPS point
@@ -883,6 +940,8 @@ class PhotoData(models.Model):
         backup_instance.backup_table(self.table_name, data_string.encode())
 
     def save(self, *args, run_backup=True, **kwargs):
+        self.latitude = round_lat_lon(self.latitude)
+        self.longitude = round_lat_lon(self.longitude)
         if self.taken_at is None:
             self.taken_at = self.find_taken_at()
         super().save(*args, **kwargs)

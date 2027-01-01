@@ -127,6 +127,9 @@ class TestBulkLoadJsonDump(TestCase):
         self.assertEqual(datetime(2026, 8, 30, 12, 10, 3, tzinfo=timezone.utc), point.datetime)
         self.assertEqual(37, point.elevation)
         self.assertIsNone(GPSPoint.objects.get(pk=2).elevation)
+        # lat/lon from old dumps are rounded to the global precision
+        self.assertEqual(round(52.1 + 3 / 1000, 6), point.latitude)
+        self.assertEqual(0.16, point.longitude)
 
         # Loading again updates the existing points instead of failing or duplicating them
         self.objects[2]["fields"]["elevation"] = 99
