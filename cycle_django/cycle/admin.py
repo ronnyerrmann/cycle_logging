@@ -1,4 +1,5 @@
 import copy
+import datetime
 
 from django import forms
 from django.contrib import admin
@@ -180,5 +181,22 @@ class GeoLocateDataAdmin(admin.ModelAdmin):
 @admin.register(PhotoData)
 class GPhotoDataAdmin(admin.ModelAdmin):
     list_display = (
-        'filename', 'description', 'latitude', 'longitude', 'thumbnail'
+        'filename', 'description', 'taken_at_human', 'latitude', 'longitude'
     )
+
+    @admin.display(description="Taken at (UTC)", ordering='taken_at')
+    def taken_at_human(self, obj):
+        """ Date and time of taken_at (a Unix timestamp in UTC) without conversion to the browser time zone """
+        if obj.taken_at is None:
+            return "-"
+        # Same representation as the photo viewer: date and time in UTC, clearly marked as such
+        extracted_time = datetime.datetime.fromtimestamp(obj.taken_at, datetime.timezone.utc)
+        return extracted_time.strftime("%Y-%m-%d %H:%M:%S")
+
+    readonly_fields = ('taken_at_human',)
+
+    # Widen the raw Unix timestamp widget so the full value is visible on the change page
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == 'taken_at':
+            kwargs['widget'] = forms.NumberInput(attrs={'size': 20})
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
